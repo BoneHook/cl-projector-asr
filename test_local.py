@@ -10,6 +10,7 @@ import torch.nn.functional as F
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "src"))
 
 from metrics import compute_streaming_metrics, compute_wait_stats
+from prepare_aishell import align_text_to_chunks_by_energy
 from projectors import StatefulCausalConv2x, compute_budget_loss
 from streaming_asr_model import StreamingSpeechLLM
 
@@ -250,6 +251,23 @@ def test_zero_emit_chunk_defers_text_and_feedback():
     print(f"[PASS] Zero-emit chunk deferral test (skip_rate={float(out['skip_rate']):.2f}, loss={float(out['loss']):.3f})")
 
 
+def test_chunk_alignment_no_tail_duplication():
+    """验收标准 6：验证能量分块文本分配绝不重复尾字，任意静音分布下拼接严格等于原文"""
+    cases = [
+        ("甲乙丙丁", [1.0, 1.0]),
+        ("甲乙丙丁", [1.0, 1.0, 0.0]),
+        ("甲乙丙丁", [0.0, 1.0, 1.0, 0.0]),
+        ("甲乙丙丁", [0.0, 0.0]),
+        ("甲", [1.0, 1.0, 1.0]),
+        ("今天天气很好非常适合出门散步", [0.01, 0.5, 0.8, 0.02, 0.9, 0.6, 0.01]),
+    ]
+    for text, energies in cases:
+        chunks = align_text_to_chunks_by_energy(text, energies)
+        assert "".join(chunks) == text, f"Mismatch for {text}, {energies}: {chunks}"
+    assert align_text_to_chunks_by_energy("甲乙丙丁", [1.0, 1.0]) == ["甲乙", "丙丁"]
+    print("[PASS] align_text_to_chunks_by_energy zero tail-duplication verified!")
+
+
 if __name__ == "__main__":
     test_stateful_causal_conv_exact_equivalence()
     test_scorer_receives_direct_asr_gradient()
@@ -257,4 +275,5 @@ if __name__ == "__main__":
     test_metrics_sdi_and_boundary()
     test_st_budget_loss_catches_threshold_cheat()
     test_zero_emit_chunk_defers_text_and_feedback()
+    test_chunk_alignment_no_tail_duplication()
     print("\nALL V4 UNIT TESTS PASSED WITH ZERO ERRORS!")

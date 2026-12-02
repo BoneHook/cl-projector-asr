@@ -6,10 +6,7 @@ import os
 import random
 from typing import Dict, List, Tuple
 
-import soundfile as sf
 import torch
-import torchaudio
-from tqdm import tqdm
 
 
 def load_aishell_transcripts(transcript_path: str) -> Dict[str, str]:
@@ -50,27 +47,24 @@ def align_text_to_chunks_by_energy(
         total_w = float(num_chunks)
 
     n_chars = len(text)
-    chunk_texts: List[str] = []
+    chunk_texts: List[str] = [""] * num_chunks
+    active_indices = [i for i, w in enumerate(active_weights) if w > 0.0]
+    last_active_idx = active_indices[-1]
+
     cursor = 0
     cum_w = 0.0
-    for idx, w in enumerate(active_weights):
-        if idx == num_chunks - 1:
-            chunk_texts.append(text[cursor:])
-        elif w == 0.0:
-            chunk_texts.append("")
+    for idx in active_indices:
+        if idx == last_active_idx:
+            chunk_texts[idx] = text[cursor:]
+            cursor = n_chars
         else:
-            cum_w += w
+            cum_w += active_weights[idx]
             target_end = int(round(n_chars * (cum_w / total_w)))
             target_end = max(cursor, min(n_chars, target_end))
-            chunk_texts.append(text[cursor:target_end])
+            chunk_texts[idx] = text[cursor:target_end]
             cursor = target_end
 
-    # 确保所有字符都被分配完
-    if cursor < n_chars:
-        for idx in range(num_chunks - 1, -1, -1):
-            if active_weights[idx] > 0:
-                chunk_texts[idx] += text[cursor:]
-                break
+    assert "".join(chunk_texts) == text, f"Alignment invariant violated: {chunk_texts} vs {text}"
     return chunk_texts
 
 
@@ -108,6 +102,8 @@ class StreamingEncoderExtractor:
         wav_path: str,
         chunk_ms: int = 640,
     ) -> Tuple[List[torch.Tensor], List[float]]:
+        import soundfile as sf
+        import torchaudio
         wav, sr = sf.read(wav_path, dtype="float32")
         if wav.ndim > 1:
             wav = wav.mean(axis=-1)
@@ -215,6 +211,7 @@ def process_split(
     manifest_path = os.path.join(out_dir, f"{split}.jsonl")
 
     kept = 0
+    from tqdm import tqdm
     with open(manifest_path, "w", encoding="utf-8") as mf:
         for wav_path in tqdm(wav_files, desc=f"Preparing {split}"):
             utt_id = os.path.splitext(os.path.basename(wav_path))[0]
