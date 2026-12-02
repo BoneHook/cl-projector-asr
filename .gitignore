@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
+*.pt
+*.pth
+*.tgz
+*.tar.gz
+cache*/
+checkpoints*/
+.DS_Store

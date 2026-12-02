@@ -1,0 +1,260 @@
+import os
+import random
+import sys
+from types import SimpleNamespace
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "src"))
+
+from metrics import compute_streaming_metrics, compute_wait_stats
+from projectors import StatefulCausalConv2x, compute_budget_loss
+from streaming_asr_model import StreamingSpeechLLM
+
+
+class TinyMockCausalLM(nn.Module):
+    """模拟 HuggingFace Qwen2.5 接口的极轻量 CausalLM"""
+
+    def __init__(self, vocab_size: int = 128, hidden_size: int = 64):
+        super().__init__()
+        self.config = SimpleNamespace(hidden_size=hidden_size)
+        self.embed = nn.Embedding(vocab_size, hidden_size)
+        self.gru = nn.GRU(hidden_size, hidden_size, batch_first=True)
+        self.lm_head = nn.Linear(hidden_size, vocab_size)
+
+    def get_input_embeddings(self):
+        return self.embed
+
+    def forward(
+        self,
+        input_ids=None,
+        inputs_embeds=None,
+        attention_mask=None,
+        labels=None,
+        past_key_values=None,
+        use_cache=False,
+        output_hidden_states=False,
+    ):
+        if inputs_embeds is None:
+            inputs_embeds = self.embed(input_ids)
+
+        h_out, next_state = self.gru(inputs_embeds, past_key_values)
+        logits = self.lm_head(h_out)
+
+        loss = None
+        if labels is not None:
+            shift_logits = logits[:, :-1, :].contiguous()
+            shift_labels = labels[:, 1:].contiguous()
+            loss = F.cross_entropy(
+                shift_logits.view(-1, shift_logits.size(-1)),
+                shift_labels.view(-1),
+                ignore_index=-100,
+            )
+
+        return SimpleNamespace(
+            loss=loss,
+            logits=logits,
+            hidden_states=(h_out,) if output_hidden_states else None,
+            past_key_values=next_state if use_cache else None,
+        )
+
+
+def test_stateful_causal_conv_exact_equivalence():
+    """
+    验收标准 1：同一组权重下，将同一段特征分别整句输入、按奇偶长度随机切块输入，
+    验证输出个数、数值 (max_diff < 1e-5) 与时间戳严格逐点一致（含奇数/偶数末块）！
+    """
+    torch.manual_seed(123)
+    rng = random.Random(123)
+    conv = StatefulCausalConv2x(d_enc=16, d_proj=24).eval()
+
+    max_diff_overall = 0.0
+    for T in [1, 2, 3, 4, 5, 6, 7, 11, 15, 22, 37, 64]:
+        x_full = torch.randn(T, 16)
+        with torch.no_grad():
+            y_full, ts_full = conv.forward_full(x_full)
+
+        # 随机奇偶长度切块测试 10 次
+        for _ in range(10):
+            chunks = []
+            pos = 0
+            while pos < T:
+                step = rng.choice([1, 2, 3, 4, 5, 7])
+                end = min(T, pos + step)
+                chunks.append(x_full[pos:end])
+                pos = end
+
+            state = conv.init_buf(x_full.device, x_full.dtype)
+            ys = []
+            ts = []
+            with torch.no_grad():
+                for idx, ch in enumerate(chunks):
+                    y_c, ts_c, state = conv.forward_chunk_single(
+                        ch, state, is_final=(idx == len(chunks) - 1)
+                    )
+                    if y_c.size(0) > 0:
+                        ys.append(y_c)
+                    ts.extend(ts_c)
+
+            y_stream = torch.cat(ys, dim=0) if len(ys) > 0 else x_full.new_zeros((0, 24))
+            assert y_stream.shape == y_full.shape, f"Shape mismatch for T={T}: {y_stream.shape} vs {y_full.shape}"
+            assert ts == ts_full, f"Timestamp mismatch for T={T}: {ts} vs {ts_full}"
+            diff = float((y_stream - y_full).abs().max().item())
+            max_diff_overall = max(max_diff_overall, diff)
+            assert diff < 1e-5, f"Numerical mismatch for T={T}: max_diff={diff}"
+
+    print(f"[PASS] StatefulCausalConv2x exact pointwise equivalence (max_abs_diff={max_diff_overall:.2e})")
+
+
+def test_scorer_receives_direct_asr_gradient():
+    """
+    验收标准 2：即使 budget_lambda=0.0（纯 ASR 交叉熵），硬门控 1..4 合并的打分器必须收到非零有限梯度！
+    """
+    torch.manual_seed(7)
+    d_enc, d_proj, d_llm = 32, 48, 64
+    prompt_ids = torch.tensor([1, 2, 3], dtype=torch.long)
+    enc_batch = [[torch.randn(11, d_enc), torch.randn(9, d_enc), torch.randn(7, d_enc)]]
+    txt_batch = [[torch.tensor([10, 11]), torch.tensor([]), torch.tensor([12, 13])]]
+
+    for mode in ("open_merge", "closed_loop_merge"):
+        llm = TinyMockCausalLM(vocab_size=128, hidden_size=d_llm)
+        model = StreamingSpeechLLM(
+            llm=llm,
+            d_enc=d_enc,
+            d_proj=d_proj,
+            eoc_token_id=126,
+            eos_token_id=127,
+            pad_token_id=0,
+            projector_mode=mode,
+            target_rate=0.2797,
+            budget_lambda=0.0,  # 关闭预算 Loss，纯测 ASR 梯度是否直达打分器
+        )
+        model.train()
+        out = model(prompt_ids, enc_batch, txt_batch)
+        out["loss"].backward()
+
+        g1 = model.projector.scorer_fc1.weight.grad
+        g2 = model.projector.scorer_fc2.weight.grad
+        assert g1 is not None and torch.isfinite(g1).all() and g1.abs().sum().item() > 0, f"[{mode}] scorer_fc1 got zero grad!"
+        assert g2 is not None and torch.isfinite(g2).all() and g2.abs().sum().item() > 0, f"[{mode}] scorer_fc2 got zero grad!"
+        print(
+            f"[PASS] Direct ASR gradient to scorer ({mode}): "
+            f"|grad_fc1|={g1.abs().mean().item():.3e}, |grad_fc2|={g2.abs().mean().item():.3e}"
+        )
+
+
+def test_all_4_configs_end_to_end():
+    """
+    验收标准 3：验证 A/B/C/D 四组配置全链路前向、反向、严格流式推理、每帧恰好归属 1 组且最大等待 <= 3 步。
+    """
+    torch.manual_seed(42)
+    d_enc, d_proj, d_llm = 32, 48, 64
+    prompt_ids = torch.tensor([1, 2, 3, 4], dtype=torch.long)
+    # 故意混用奇数和偶数长度 chunk：11 + 10 + 7 = 28 帧 -> 2x 卷积产出 ceil(28/2) = 14 个 2x 状态
+    enc_batch = [
+        [torch.randn(11, d_enc), torch.randn(10, d_enc), torch.randn(7, d_enc)],
+        [torch.randn(9, d_enc), torch.randn(6, d_enc)],
+    ]
+    txt_batch = [
+        [torch.tensor([10, 11]), torch.tensor([]), torch.tensor([12, 13, 14])],
+        [torch.tensor([20, 21]), torch.tensor([22])],
+    ]
+
+    for mode in ("fixed", "stateful_fixed_merge", "open_merge", "closed_loop_merge"):
+        llm = TinyMockCausalLM(vocab_size=128, hidden_size=d_llm)
+        model = StreamingSpeechLLM(
+            llm=llm,
+            d_enc=d_enc,
+            d_proj=d_proj,
+            eoc_token_id=126,
+            eos_token_id=127,
+            pad_token_id=0,
+            projector_mode=mode,
+            target_rate=0.2797,
+            budget_lambda=10.0,
+        )
+        model.train()
+        out = model(prompt_ids, enc_batch, txt_batch)
+        assert torch.isfinite(out["loss"]), f"[{mode}] non-finite loss"
+        out["loss"].backward()
+
+        gen = model.generate_streaming(prompt_ids, enc_batch[0], max_new_tokens_per_chunk=5)
+        assert gen["total_frames"] == 28
+        if mode != "fixed":
+            # 严格验收：28 帧经 2x 卷积产出 14 个有效状态，每个状态恰好归属 1 组，且每组长度 in [1..4]
+            assert sum(gen["group_sizes"]) == 14, f"[{mode}] sum(group_sizes)={sum(gen['group_sizes'])} != 14"
+            assert all(1 <= g <= 4 for g in gen["group_sizes"]), f"[{mode}] invalid group sizes: {gen['group_sizes']}"
+            assert all(0 <= w <= 3 for w in gen["wait_steps"]), f"[{mode}] wait > 3: {gen['wait_steps']}"
+
+        ws = compute_wait_stats(gen["wait_steps"], step_ms=120.0)
+        print(
+            f"[PASS] Config={mode:20s} | loss={float(out['loss']):.3f} | "
+            f"rate={gen['token_rate']:.3f} ({gen['compression_ratio']:.2f}x) | "
+            f"wait_mean={ws['wait_ms_mean']}ms p95={ws['wait_ms_p95']}ms"
+        )
+
+
+def test_metrics_sdi_and_boundary():
+    res = compute_streaming_metrics(
+        ref_chunks_list=[["今天", "天气", "很好"]],
+        hyp_texts=["今天天汽很"],  # 1 个替换('气'->'汽') + 1 个删除('好')
+    )
+    assert res["sub_cnt"] == 1 and res["del_cnt"] == 1 and res["ins_cnt"] == 0
+    assert abs(res["cer"] - 33.333) < 0.01
+    print(f"[PASS] S/D/I & Boundary CER metrics: {res}")
+
+
+def test_st_budget_loss_catches_threshold_cheat():
+    """
+    验收标准 4：验证反例 p_t = 0.5594 时，由于全部越过 0.5 阈值 (hard_emit=1.0)，
+    ST 实际发射率预算损失必须显著大于 0，且梯度把 p_t 往下拉（不再漏洞归零）！
+    """
+    p = torch.full((20,), 0.5594, requires_grad=True)
+    hard = (p >= 0.5).float()
+    st_emit = (hard - p.detach()) + p
+    loss_b = compute_budget_loss([st_emit], target_frame_rate=0.2797)
+    assert float(loss_b.item()) > 0.15, f"Budget loss failed to penalize p=0.5594 cheat: {loss_b.item()}"
+    loss_b.backward()
+    assert (p.grad > 0).all(), "Gradient must push p_t downward when actual firing rate (1.0) > target (0.5594)"
+    print(f"[PASS] ST budget loss catches p=0.5594 cheat (loss={loss_b.item():.4f}, grad={p.grad[0].item():.4f})")
+
+
+def test_zero_emit_chunk_defers_text_and_feedback():
+    """
+    验收标准 5：当短块零发射时，训练必须与推理一致——待监督文本顺延到下一块，
+    不提前进 LLM，也不提前更新闭环反馈状态。
+    """
+    torch.manual_seed(99)
+    llm = TinyMockCausalLM(vocab_size=128, hidden_size=64)
+    model = StreamingSpeechLLM(
+        llm=llm,
+        d_enc=16,
+        d_proj=24,
+        eoc_token_id=126,
+        eos_token_id=127,
+        pad_token_id=0,
+        projector_mode="closed_loop_merge",
+        target_rate=0.2797,
+        budget_lambda=10.0,
+    )
+    prompt_ids = torch.tensor([1, 2], dtype=torch.long)
+    # Chunk 0 仅 1 帧 -> 2x 因果卷积在非末块产出 0 个状态 -> 必为零发射块
+    enc_batch = [[torch.randn(1, 16), torch.randn(7, 16)]]
+    txt_batch = [[torch.tensor([10, 11]), torch.tensor([12, 13])]]
+    out = model(prompt_ids, enc_batch, txt_batch)
+    assert abs(float(out["skip_rate"].item()) - 0.5) < 1e-6, f"Expected chunk 0 deferred, got skip_rate={out['skip_rate']}"
+    assert torch.isfinite(out["loss"])
+    out["loss"].backward()
+    print(f"[PASS] Zero-emit chunk deferral test (skip_rate={float(out['skip_rate']):.2f}, loss={float(out['loss']):.3f})")
+
+
+if __name__ == "__main__":
+    test_stateful_causal_conv_exact_equivalence()
+    test_scorer_receives_direct_asr_gradient()
+    test_all_4_configs_end_to_end()
+    test_metrics_sdi_and_boundary()
+    test_st_budget_loss_catches_threshold_cheat()
+    test_zero_emit_chunk_defers_text_and_feedback()
+    print("\nALL V4 UNIT TESTS PASSED WITH ZERO ERRORS!")

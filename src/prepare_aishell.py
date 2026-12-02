@@ -1,0 +1,267 @@
+import argparse
+import glob
+import json
+import math
+import os
+import random
+from typing import Dict, List, Tuple
+
+import soundfile as sf
+import torch
+import torchaudio
+from tqdm import tqdm
+
+
+def load_aishell_transcripts(transcript_path: str) -> Dict[str, str]:
+    trans: Dict[str, str] = {}
+    with open(transcript_path, "r", encoding="utf-8") as f:
+        for line in f:
+            parts = line.strip().split()
+            if len(parts) >= 2:
+                utt_id = parts[0]
+                text = "".join(parts[1:])
+                trans[utt_id] = text
+    return trans
+
+
+def align_text_to_chunks_by_energy(
+    text: str,
+    chunk_energies: List[float],
+) -> List[str]:
+    """
+    基于每个 chunk 的声学能量占比（过滤静音段），将参考文本自然分配到各个语音块中。
+    特点：
+    - 全静音块自动分配空字符串 ""，用于训练模型在静音块发射 0 token 并跳过 LLM；
+    - 相比按时间均匀切分，能大幅贴合实际发声区间；
+    - 后续也可无缝替换为 CTC forced alignment 时间戳。
+    """
+    num_chunks = len(chunk_energies)
+    if num_chunks == 0:
+        return []
+    if len(text) == 0:
+        return [""] * num_chunks
+
+    max_e = max(chunk_energies) if len(chunk_energies) > 0 else 1.0
+    # 能量低于峰值 8% 的块视为静音/背景底噪块
+    active_weights = [e if e >= 0.08 * max_e else 0.0 for e in chunk_energies]
+    total_w = sum(active_weights)
+    if total_w <= 1e-8:
+        active_weights = [1.0] * num_chunks
+        total_w = float(num_chunks)
+
+    n_chars = len(text)
+    chunk_texts: List[str] = []
+    cursor = 0
+    cum_w = 0.0
+    for idx, w in enumerate(active_weights):
+        if idx == num_chunks - 1:
+            chunk_texts.append(text[cursor:])
+        elif w == 0.0:
+            chunk_texts.append("")
+        else:
+            cum_w += w
+            target_end = int(round(n_chars * (cum_w / total_w)))
+            target_end = max(cursor, min(n_chars, target_end))
+            chunk_texts.append(text[cursor:target_end])
+            cursor = target_end
+
+    # 确保所有字符都被分配完
+    if cursor < n_chars:
+        for idx in range(num_chunks - 1, -1, -1):
+            if active_weights[idx] > 0:
+                chunk_texts[idx] += text[cursor:]
+                break
+    return chunk_texts
+
+
+class StreamingEncoderExtractor:
+    """
+    封装流式语音编码器特征提取：
+    - backend='funasr': 使用 FunASR 原生中文流式 Paraformer Encoder（推荐，学术界认可度高）
+    - backend='fbank': 极速 80 维 Mel-Fbank（本地调试或无网络测试备用）
+    """
+
+    def __init__(self, backend: str = "funasr", device: str = "cuda"):
+        self.backend = backend
+        self.device = device
+        self.d_enc = 80
+
+        if backend == "funasr":
+            from funasr import AutoModel
+
+            print("[Extractor] Loading FunASR streaming Paraformer encoder...")
+            self.model = AutoModel(
+                model="paraformer-zh-streaming",
+                device=device,
+                disable_update=True,
+            )
+            self.inner_model = self.model.model
+            self.inner_model.eval()
+            self.frontend = self.model.kwargs["frontend"]
+            self.d_enc = 512
+        else:
+            self.d_enc = 80
+
+    @torch.no_grad()
+    def extract_chunks(
+        self,
+        wav_path: str,
+        chunk_ms: int = 640,
+    ) -> Tuple[List[torch.Tensor], List[float]]:
+        wav, sr = sf.read(wav_path, dtype="float32")
+        if wav.ndim > 1:
+            wav = wav.mean(axis=-1)
+        wav_t = torch.from_numpy(wav)
+        if sr != 16000:
+            wav_t = torchaudio.functional.resample(wav_t, sr, 16000)
+            sr = 16000
+
+        chunk_samples = int(sr * chunk_ms / 1000)
+        num_chunks = max(1, math.ceil(wav_t.numel() / chunk_samples))
+
+        if self.backend == "funasr":
+            # FunASR WavFrontendOnline 的内部 cache 在 CPU 上，因此先在 CPU 提取 Fbank，再送 GPU 跑流式 Encoder
+            speech_cpu = wav_t.unsqueeze(0).cpu()
+            speech_lengths_cpu = torch.tensor([wav_t.numel()], dtype=torch.long)
+            try:
+                feats, feats_lengths = self.frontend(
+                    speech_cpu, speech_lengths_cpu, cache={}, is_final=True
+                )
+            except TypeError:
+                feats, feats_lengths = self.frontend(speech_cpu, speech_lengths_cpu)
+
+            feats = feats.to(self.device)
+            feats_lengths = feats_lengths.to(self.device)
+            # Paraformer frontend 经过 LFR (6x下采样 -> 60ms/帧)
+            total_frames = int(feats_lengths[0].item())
+            frames_per_chunk = max(1, int(round(chunk_ms / 60.0)))
+
+            cache = {}
+            chunk_feats: List[torch.Tensor] = []
+            chunk_energies: List[float] = []
+
+            for start in range(0, total_frames, frames_per_chunk):
+                end = min(total_frames, start + frames_per_chunk)
+                sub_f = feats[:, start:end, :]
+                sub_len = torch.tensor([end - start], dtype=torch.long, device=self.device)
+                is_final = (end >= total_frames)
+
+                try:
+                    # FunASR Streaming Paraformer Encoder 原生流式接口
+                    enc_res = self.inner_model.encoder(
+                        sub_f,
+                        sub_len,
+                        cache=cache,
+                        is_final=is_final,
+                    )
+                except TypeError:
+                    # 兼容不同 FunASR 版本签名
+                    enc_res = self.inner_model.encoder(sub_f, sub_len)
+
+                enc_out = enc_res[0] if isinstance(enc_res, (tuple, list)) else enc_res
+                chunk_feats.append(enc_out.squeeze(0).half().cpu())  # [L_c, 512]
+                # 用对应波形段 RMS 作为能量估计
+                s_wav = int(start * 0.06 * sr)
+                e_wav = min(wav_t.numel(), int(end * 0.06 * sr))
+                seg_wav = wav_t[s_wav:e_wav]
+                rms = float(seg_wav.pow(2).mean().sqrt().item()) if seg_wav.numel() > 0 else 0.0
+                chunk_energies.append(rms)
+
+            self.d_enc = chunk_feats[0].size(-1)
+            return chunk_feats, chunk_energies
+
+        else:
+            # 轻量 Fbank 模式（10ms 帧移 -> 4x 拼接成 40ms/帧）
+            fbank = torchaudio.compliance.kaldi.fbank(
+                wav_t.unsqueeze(0),
+                num_mel_bins=80,
+                sample_frequency=16000,
+                frame_length=25.0,
+                frame_shift=10.0,
+            )  # [T, 80]
+            frames_per_chunk = max(1, int(round(chunk_ms / 10.0)))
+            chunk_feats = []
+            chunk_energies = []
+            for start in range(0, fbank.size(0), frames_per_chunk):
+                end = min(fbank.size(0), start + frames_per_chunk)
+                chunk_feats.append(fbank[start:end, :].half().cpu())
+                s_wav = int(start * 0.01 * sr)
+                e_wav = min(wav_t.numel(), int(end * 0.01 * sr))
+                seg_wav = wav_t[s_wav:e_wav]
+                rms = float(seg_wav.pow(2).mean().sqrt().item()) if seg_wav.numel() > 0 else 0.0
+                chunk_energies.append(rms)
+            return chunk_feats, chunk_energies
+
+
+def process_split(
+    aishell_dir: str,
+    split: str,
+    transcripts: Dict[str, str],
+    extractor: StreamingEncoderExtractor,
+    out_dir: str,
+    chunk_ms: int,
+    max_samples: int,
+):
+    wav_pattern = os.path.join(aishell_dir, "wav", split, "**", "*.wav")
+    wav_files = sorted(glob.glob(wav_pattern, recursive=True))
+    # 固定随机种子打乱，确保子集均匀覆盖所有 340 位说话人与全部话题（避免只抽到前 4 个说话人过拟合）
+    rng = random.Random(42)
+    rng.shuffle(wav_files)
+    if max_samples > 0:
+        wav_files = wav_files[:max_samples]
+
+    split_feat_dir = os.path.join(out_dir, f"feats_{split}")
+    os.makedirs(split_feat_dir, exist_ok=True)
+    manifest_path = os.path.join(out_dir, f"{split}.jsonl")
+
+    kept = 0
+    with open(manifest_path, "w", encoding="utf-8") as mf:
+        for wav_path in tqdm(wav_files, desc=f"Preparing {split}"):
+            utt_id = os.path.splitext(os.path.basename(wav_path))[0]
+            if utt_id not in transcripts:
+                continue
+            text = transcripts[utt_id]
+            chunks, energies = extractor.extract_chunks(wav_path, chunk_ms=chunk_ms)
+            chunk_texts = align_text_to_chunks_by_energy(text, energies)
+
+            feat_path = os.path.join(split_feat_dir, f"{utt_id}.pt")
+            torch.save(chunks, feat_path)
+
+            record = {
+                "utt_id": utt_id,
+                "feat_path": feat_path,
+                "d_enc": int(chunks[0].size(-1)),
+                "num_chunks": len(chunks),
+                "text": text,
+                "chunk_texts": chunk_texts,
+            }
+            mf.write(json.dumps(record, ensure_ascii=False) + "\n")
+            kept += 1
+
+    print(f"[Done] {split}: saved {kept} utterances to {manifest_path}")
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--aishell_dir", type=str, required=True, help="Path to data_aishell")
+    parser.add_argument("--out_dir", type=str, required=True, help="Cache output directory")
+    parser.add_argument("--backend", type=str, default="funasr", choices=["funasr", "fbank"])
+    parser.add_argument("--chunk_ms", type=int, default=640, help="Streaming chunk size in ms")
+    parser.add_argument("--max_train", type=int, default=5000, help="MVP subset size (0 for all 120k)")
+    parser.add_argument("--max_dev", type=int, default=500, help="Dev subset size (0 for all)")
+    parser.add_argument("--max_test", type=int, default=500, help="Test subset size (0 for all)")
+    args = parser.parse_args()
+
+    os.makedirs(args.out_dir, exist_ok=True)
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    trans_path = os.path.join(args.aishell_dir, "transcript", "aishell_transcript_v0.8.txt")
+    transcripts = load_aishell_transcripts(trans_path)
+    extractor = StreamingEncoderExtractor(backend=args.backend, device=device)
+
+    process_split(args.aishell_dir, "train", transcripts, extractor, args.out_dir, args.chunk_ms, args.max_train)
+    process_split(args.aishell_dir, "dev", transcripts, extractor, args.out_dir, args.chunk_ms, args.max_dev)
+    process_split(args.aishell_dir, "test", transcripts, extractor, args.out_dir, args.chunk_ms, args.max_test)
+
+
+if __name__ == "__main__":
+    main()
