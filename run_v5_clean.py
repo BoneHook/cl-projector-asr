@@ -59,6 +59,8 @@ def main():
                 "--d_proj", "512",
                 "--target_rate", target_rate,
                 "--budget_lambda", "10.0",
+                "--feedback_dropout", "0.30",
+                "--seed", "42",
                 "--epochs", epochs,
                 "--batch_size", "4",
                 "--grad_accum", "2",

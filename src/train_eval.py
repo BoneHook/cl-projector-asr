@@ -1,6 +1,7 @@
 import argparse
 import json
 import os
+import random
 import time
 from typing import Dict, List
 
@@ -251,12 +252,17 @@ def evaluate_streaming(
         ref_chunks_list.append(item["chunk_texts_str"])
         hyp_texts.append(hyp)
         if save_preds_path:
+            chunk_hyps = [
+                tokenizer.decode(c_ids, skip_special_tokens=True)
+                for c_ids in res["chunk_generated_ids"]
+            ]
             pred_records.append(
                 {
                     "utt_id": item["utt_id"],
                     "ref": item["text"],
                     "hyp": hyp,
                     "chunk_texts": item["chunk_texts_str"],
+                    "chunk_hyps": chunk_hyps,
                     "token_rate": round(res["token_rate"], 4),
                     "wait_steps": res["wait_steps"],
                     "group_sizes": res["group_sizes"],
@@ -319,6 +325,8 @@ def main():
     # 公平预算对齐 Config A (fixed) 的实测帧级 token rate = 0.2797 (3.58x)
     parser.add_argument("--target_rate", type=float, default=0.2797)
     parser.add_argument("--budget_lambda", type=float, default=10.0)
+    parser.add_argument("--feedback_dropout", type=float, default=0.30)
+    parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--epochs", type=int, default=5)
     parser.add_argument("--batch_size", type=int, default=4)
     parser.add_argument("--grad_accum", type=int, default=2)
@@ -328,6 +336,12 @@ def main():
     parser.add_argument("--max_eval_samples", type=int, default=100)
     parser.add_argument("--eval_only_dir", type=str, default="", help="Only evaluate an existing checkpoint dir (projector_best + lora_best)")
     args = parser.parse_args()
+
+    # 固定随机种子，确保 C / D_scorer_only / D_full 拥有完全一致的训练数据顺序与初始化控制
+    random.seed(args.seed)
+    torch.manual_seed(args.seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(args.seed)
 
     amp_dtype, use_scaler = get_precision_config()
     llm, tokenizer, eoc_id = load_llm_with_lora(
@@ -350,6 +364,7 @@ def main():
         downsample_rate=args.downsample_rate,
         target_rate=args.target_rate,
         budget_lambda=args.budget_lambda,
+        feedback_dropout=args.feedback_dropout,
     )
     device = next(model.llm.parameters()).device
     model.projector.to(device=device, dtype=torch.float32)
@@ -380,10 +395,13 @@ def main():
     )
     scaler = torch.amp.GradScaler("cuda", enabled=use_scaler)
 
+    g = torch.Generator()
+    g.manual_seed(args.seed)
     train_loader = DataLoader(
         train_ds,
         batch_size=args.batch_size,
         shuffle=True,
+        generator=g,
         collate_fn=collate_fn,
     )
 
