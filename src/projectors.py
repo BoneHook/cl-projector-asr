@@ -207,6 +207,7 @@ class StatefulMergeProjector(nn.Module):
         d_llm: int,
         dynamic_merge: bool = True,
         use_llm_feedback: bool = True,
+        use_film: bool = True,
         max_group_size: int = 4,
         fixed_group_size: int = 2,
         init_emit_rate_2x: float = 0.56,
@@ -219,6 +220,7 @@ class StatefulMergeProjector(nn.Module):
         self.d_llm = d_llm
         self.dynamic_merge = dynamic_merge
         self.use_llm_feedback = use_llm_feedback and dynamic_merge
+        self.use_film = use_film and self.use_llm_feedback
         self.max_group_size = max_group_size
         self.fixed_group_size = fixed_group_size
         self.feedback_dropout = feedback_dropout
@@ -227,19 +229,20 @@ class StatefulMergeProjector(nn.Module):
         # 1. 严格逐点等价的 2x 有状态因果卷积
         self.causal_conv = StatefulCausalConv2x(d_enc, d_proj)
 
-        # 2. LLM 历史已提交语义反馈 FiLM（仅 Config D 启用，零初始化确保起点完全等价于 Config C）
+        # 2. LLM 历史已提交语义反馈投影 + 可选 FiLM 声学调制
         if self.use_llm_feedback:
             self.fb_proj = nn.Sequential(
                 nn.LayerNorm(d_llm),
                 nn.Linear(d_llm, d_proj),
                 nn.SiLU(),
             )
-            self.film_gamma = nn.Linear(d_proj, d_proj)
-            self.film_beta = nn.Linear(d_proj, d_proj)
-            nn.init.zeros_(self.film_gamma.weight)
-            nn.init.zeros_(self.film_gamma.bias)
-            nn.init.zeros_(self.film_beta.weight)
-            nn.init.zeros_(self.film_beta.bias)
+            if self.use_film:
+                self.film_gamma = nn.Linear(d_proj, d_proj)
+                self.film_beta = nn.Linear(d_proj, d_proj)
+                nn.init.zeros_(self.film_gamma.weight)
+                nn.init.zeros_(self.film_gamma.bias)
+                nn.init.zeros_(self.film_beta.weight)
+                nn.init.zeros_(self.film_beta.bias)
 
         # 3. 动态分组打分器（每步决定“在此处结束当前组并发射 token”还是“继续合并，最多 4 步”）
         if self.dynamic_merge:
@@ -344,12 +347,15 @@ class StatefulMergeProjector(nn.Module):
                 x_b, st_b["conv_state"], is_final=is_final
             )
 
-            # Step 2: FiLM 语义反馈调制（仅 Config D）
+            # Step 2: 可选 FiLM 语义反馈调制（closed_loop_scorer_only 跳过 FiLM，仅将 fb_b 传入打分器）
             if self.use_llm_feedback and u_seq.size(0) > 0:
                 fb_b = fb_proj_batch[b]  # [d_proj]
-                gamma = self.film_gamma(fb_b).unsqueeze(0)  # [1, d_proj]
-                beta = self.film_beta(fb_b).unsqueeze(0)    # [1, d_proj]
-                u_mod = u_seq * (1.0 + gamma) + beta
+                if self.use_film:
+                    gamma = self.film_gamma(fb_b).unsqueeze(0)  # [1, d_proj]
+                    beta = self.film_beta(fb_b).unsqueeze(0)    # [1, d_proj]
+                    u_mod = u_seq * (1.0 + gamma) + beta
+                else:
+                    u_mod = u_seq
             else:
                 fb_b = None
                 u_mod = u_seq
@@ -477,6 +483,18 @@ def build_projector(
             max_group_size=4,
             init_emit_rate_2x=target_emit_2x,
         )
+    elif mode == "closed_loop_scorer_only":
+        return StatefulMergeProjector(
+            d_enc=d_enc,
+            d_proj=d_proj,
+            d_llm=d_llm,
+            dynamic_merge=True,
+            use_llm_feedback=True,
+            use_film=False,
+            max_group_size=4,
+            init_emit_rate_2x=target_emit_2x,
+            feedback_dropout=feedback_dropout,
+        )
     elif mode == "closed_loop_merge":
         return StatefulMergeProjector(
             d_enc=d_enc,
@@ -484,6 +502,7 @@ def build_projector(
             d_llm=d_llm,
             dynamic_merge=True,
             use_llm_feedback=True,
+            use_film=True,
             max_group_size=4,
             init_emit_rate_2x=target_emit_2x,
             feedback_dropout=feedback_dropout,
@@ -491,7 +510,7 @@ def build_projector(
     else:
         raise ValueError(
             f"Unknown projector mode: {mode}. "
-            "Choose from fixed / stateful_fixed_merge / open_merge / closed_loop_merge."
+            "Choose from fixed / stateful_fixed_merge / open_merge / closed_loop_scorer_only / closed_loop_merge."
         )
 
 

@@ -158,7 +158,7 @@ def calibrate_threshold_on_dev(
     在 Dev50 上按【实测发射率】校准动态合并阈值 tau，确保 Config C 与 Config D
     在 Test 评测时拥有与 Config A (0.2797) 严格对齐的实际 token 预算。
     """
-    if model.projector_mode not in ("open_merge", "closed_loop_merge"):
+    if model.projector_mode not in ("open_merge", "closed_loop_scorer_only", "closed_loop_merge"):
         return 0.5
     model.eval()
     device = next(model.projector.parameters()).device
@@ -166,8 +166,9 @@ def calibrate_threshold_on_dev(
     n = min(len(dev_ds), n_calib)
 
     # 预先缓存 Dev50 的文本前缀隐状态用于快速扫描（几秒内完成）
+    use_fb = model.projector_mode in ("closed_loop_scorer_only", "closed_loop_merge")
     fb_tables = None
-    if model.projector_mode == "closed_loop_merge":
+    if use_fb:
         text_batch = [dev_ds[i]["text_chunks"] for i in range(n)]
         fb_tables = model._precompute_text_hidden_table(prompt_ids, text_batch, device)
 
@@ -191,7 +192,7 @@ def calibrate_threshold_on_dev(
                 tot_frames += h_c.size(0)
                 emitted, _, state, _ = model.projector.forward_chunk(
                     h_c.unsqueeze(0),
-                    llm_fb=cur_fb if model.projector_mode == "closed_loop_merge" else None,
+                    llm_fb=cur_fb if use_fb else None,
                     state=state,
                     is_final=is_final,
                     emit_threshold=tau,
@@ -222,12 +223,14 @@ def evaluate_streaming(
     max_eval_samples: int = 100,
     frame_sec: float = 0.06,
     emit_threshold: float = 0.5,
+    save_preds_path: str = "",
 ) -> Dict:
     model.eval()
     n_eval = min(len(dataset), max_eval_samples) if max_eval_samples > 0 else len(dataset)
 
     ref_chunks_list: List[List[str]] = []
     hyp_texts: List[str] = []
+    pred_records: List[Dict] = []
     total_frames = 0
     total_tokens = 0
     total_chunks = 0
@@ -247,6 +250,18 @@ def evaluate_streaming(
         hyp = tokenizer.decode(res["generated_ids"], skip_special_tokens=True)
         ref_chunks_list.append(item["chunk_texts_str"])
         hyp_texts.append(hyp)
+        if save_preds_path:
+            pred_records.append(
+                {
+                    "utt_id": item["utt_id"],
+                    "ref": item["text"],
+                    "hyp": hyp,
+                    "chunk_texts": item["chunk_texts_str"],
+                    "token_rate": round(res["token_rate"], 4),
+                    "wait_steps": res["wait_steps"],
+                    "group_sizes": res["group_sizes"],
+                }
+            )
 
         total_frames += res["total_frames"]
         total_tokens += res["total_emitted_tokens"]
@@ -256,6 +271,13 @@ def evaluate_streaming(
         for g in res["group_sizes"]:
             g_clamped = min(max(g, 1), 4)
             group_hist[g_clamped] += 1
+
+    if save_preds_path:
+        os.makedirs(os.path.dirname(save_preds_path), exist_ok=True)
+        with open(save_preds_path, "w", encoding="utf-8") as pf:
+            for rec in pred_records:
+                pf.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        print(f"[Saved] Per-utterance predictions written to {save_preds_path}")
 
     elapsed = time.time() - t0
     total_audio_sec = total_frames * frame_sec
@@ -290,7 +312,7 @@ def main():
         "--mode",
         type=str,
         default="closed_loop_merge",
-        choices=["fixed", "stateful_fixed_merge", "open_merge", "closed_loop_merge"],
+        choices=["fixed", "stateful_fixed_merge", "open_merge", "closed_loop_scorer_only", "closed_loop_merge"],
     )
     parser.add_argument("--d_proj", type=int, default=512)
     parser.add_argument("--downsample_rate", type=int, default=4)
@@ -422,8 +444,15 @@ def main():
     dev50_best = evaluate_streaming(
         model, dev_ds, tokenizer, prompt_ids, max_eval_samples=50, emit_threshold=best_tau
     )
+    preds_path = os.path.join(args.save_dir, f"preds_{args.mode}.jsonl")
     test_metrics = evaluate_streaming(
-        model, test_ds, tokenizer, prompt_ids, max_eval_samples=args.max_eval_samples, emit_threshold=best_tau
+        model,
+        test_ds,
+        tokenizer,
+        prompt_ids,
+        max_eval_samples=args.max_eval_samples,
+        emit_threshold=best_tau,
+        save_preds_path=preds_path,
     )
     dev50_best["emit_threshold"] = best_tau
     test_metrics["emit_threshold"] = best_tau

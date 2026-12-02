@@ -98,7 +98,8 @@ class StreamingSpeechLLM(nn.Module):
         B = len(encoder_chunks_batch)
         prompt_len = prompt_ids.numel()
 
-        if self.projector_mode == "closed_loop_merge":
+        use_fb = self.projector_mode in ("closed_loop_scorer_only", "closed_loop_merge")
+        if use_fb:
             hidden_table = self._precompute_text_hidden_table(prompt_ids, text_chunks_batch, device)
         else:
             hidden_table = None
@@ -138,7 +139,7 @@ class StreamingSpeechLLM(nn.Module):
 
                 emitted_list, st_emits_c, state, _ = self.projector.forward_chunk(
                     h_c.unsqueeze(0),
-                    llm_fb=cur_llm_fb if self.projector_mode == "closed_loop_merge" else None,
+                    llm_fb=cur_llm_fb if use_fb else None,
                     state=state,
                     is_final=is_final,
                     emit_threshold=emit_threshold,
@@ -204,7 +205,7 @@ class StreamingSpeechLLM(nn.Module):
         )
         loss_asr = llm_out.loss
 
-        if self.projector_mode in ("open_merge", "closed_loop_merge") and len(all_st_emits) > 0:
+        if self.projector_mode in ("open_merge", "closed_loop_scorer_only", "closed_loop_merge") and len(all_st_emits) > 0:
             loss_budget = compute_budget_loss(all_st_emits, target_frame_rate=self.target_rate)
             loss = loss_asr + self.budget_lambda * loss_budget
         else:
@@ -268,9 +269,10 @@ class StreamingSpeechLLM(nn.Module):
             total_frames += h_c.size(0)
             is_final = (c == num_chunks - 1)
 
+            use_fb = self.projector_mode in ("closed_loop_scorer_only", "closed_loop_merge")
             emitted_list, _, state, stats = self.projector.forward_chunk(
                 h_c.unsqueeze(0),
-                llm_fb=llm_fb if self.projector_mode == "closed_loop_merge" else None,
+                llm_fb=llm_fb if use_fb else None,
                 state=state,
                 is_final=is_final,
                 emit_threshold=emit_threshold,
