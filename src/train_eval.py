@@ -440,7 +440,7 @@ def main():
                 rate=f"{float(out['token_rate']):.3f}",
             )
 
-        if epoch == args.epochs or epoch % 2 == 0:
+        if args.epochs <= 4 or epoch == args.epochs or epoch % 2 == 0:
             dev_metrics = evaluate_streaming(
                 model, dev_ds, tokenizer, prompt_ids, max_eval_samples=50
             )
