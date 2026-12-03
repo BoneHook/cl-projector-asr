@@ -65,8 +65,11 @@ def ensure_aishell_and_cache(
         dl_cmd = (
             "apt-get -qq update && apt-get -qq install -y aria2 && "
             "mkdir -p /content/data && "
-            "aria2c -c -x 16 -s 16 --summary-interval=15 --console-log-level=warn "
-            "-d /content/data -o data_aishell.tgz https://www.openslr.org/resources/33/data_aishell.tgz && "
+            "aria2c -c -x 16 -s 16 --connect-timeout=15 --timeout=30 --summary-interval=15 --console-log-level=warn "
+            "-d /content/data -o data_aishell.tgz "
+            "https://us.openslr.org/resources/33/data_aishell.tgz "
+            "https://openslr.elda.org/resources/33/data_aishell.tgz "
+            "https://openslr.magicdatatech.com/resources/33/data_aishell.tgz && "
             "tar -xzf /content/data/data_aishell.tgz -C /content/data/ && "
             "cd /content/data/data_aishell/wav && for f in *.tar.gz; do tar -xzf \"$f\" && rm -f \"$f\"; done"
         )
