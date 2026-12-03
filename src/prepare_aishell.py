@@ -84,9 +84,10 @@ class StreamingEncoderExtractor:
         if backend == "funasr":
             from funasr import AutoModel
 
-            print("[Extractor] Loading FunASR streaming Paraformer encoder...")
+            print("[Extractor] Loading FunASR streaming Paraformer encoder from HuggingFace Hub (fast CDN)...")
             self.model = AutoModel(
                 model="paraformer-zh-streaming",
+                hub="hf",
                 device=device,
                 disable_update=True,
             )
