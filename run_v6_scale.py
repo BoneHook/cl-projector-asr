@@ -35,6 +35,13 @@ def load_preds(path):
     return refs, hyps
 
 
+def _count_lines(path: str) -> int:
+    if not os.path.exists(path):
+        return 0
+    with open(path, "r", encoding="utf-8") as f:
+        return sum(1 for line in f if line.strip())
+
+
 def ensure_aishell_and_cache(
     aishell_dir: str,
     local_cache: str,
@@ -43,21 +50,25 @@ def ensure_aishell_and_cache(
     max_dev: int,
     max_test: int,
 ):
-    # 1. 若本地 SSD 已有特征缓存，直接使用
-    if os.path.exists(os.path.join(local_cache, "train.jsonl")) and os.path.exists(
-        os.path.join(local_cache, "test.jsonl")
-    ):
-        print(f"[Cache] Local SSD cache ready: {local_cache}")
-        return
-
-    # 2. 若 Google Drive 已有打包好的单份 tar 缓存，15 秒极速解压到本地 SSD
-    if os.path.exists(drive_tar):
+    # 1. 若本地 SSD 尚未解压但 Google Drive 已有部分或完整 tar 备份，先恢复到本地 SSD 支持断点续抽
+    if not os.path.exists(os.path.join(local_cache, "train.jsonl")) and os.path.exists(drive_tar):
         print(f"[Cache] Restoring {drive_tar} to local SSD...")
         os.makedirs(os.path.dirname(local_cache), exist_ok=True)
         run_cmd(["tar", "-xf", drive_tar, "-C", os.path.dirname(local_cache)])
-        if os.path.exists(os.path.join(local_cache, "train.jsonl")):
-            print(f"[Cache] Restored successfully to {local_cache}")
-            return
+
+    # 2. 检查 train / dev / test 是否已全部抽完（允许极少数缺失 transcript 的偏差）
+    n_tr = _count_lines(os.path.join(local_cache, "train.jsonl"))
+    n_dv = _count_lines(os.path.join(local_cache, "dev.jsonl"))
+    n_te = _count_lines(os.path.join(local_cache, "test.jsonl"))
+    train_ok = (n_tr >= max_train - 100) if max_train > 0 else (n_tr >= 119000)
+    dev_ok = (n_dv >= max_dev - 10) if max_dev > 0 else (n_dv >= 14000)
+    test_ok = (n_te >= max_test - 10) if max_test > 0 else (n_te >= 7000)
+
+    if train_ok and dev_ok and test_ok:
+        print(f"[Cache] Complete cache ready in {local_cache} (train={n_tr}, dev={n_dv}, test={n_te})")
+        return
+
+    print(f"[Cache] Partial or empty cache (train={n_tr}/{max_train}, dev={n_dv}/{max_dev}, test={n_te}/{max_test}), resuming...")
 
     # 3. 确保 AISHELL-1 原始音频已通过 HuggingFace CDN 高速下载解压到本地 SSD（100~300 MB/s）
     if not os.path.exists(os.path.join(aishell_dir, "wav", "train")):
@@ -71,7 +82,6 @@ def ensure_aishell_and_cache(
             local_dir="/content/data",
             allow_patterns=["data_aishell/**"],
         )
-        # 若 wav 目录下仍是子压缩包 *.tar.gz，自动批量解压
         wav_dir = os.path.join(aishell_dir, "wav")
         if os.path.exists(wav_dir) and not os.path.exists(os.path.join(wav_dir, "train")):
             run_cmd(
@@ -79,7 +89,7 @@ def ensure_aishell_and_cache(
                 shell=True,
             )
 
-    # 4. 提取 30,000 条流式 Paraformer 特征到本地高速 SSD（保留已修复的能量对齐，严格单变量）
+    # 4. 断点续抽流式 Paraformer 特征到本地高速 SSD，每 2000 条自动原子备份一次到 Drive tar
     prep_script = os.path.join(REPO_DIR, "src", "prepare_aishell.py")
     run_cmd(
         [
@@ -92,23 +102,10 @@ def ensure_aishell_and_cache(
             "--max_train", str(max_train),
             "--max_dev", str(max_dev),
             "--max_test", str(max_test),
+            "--sync_tar", drive_tar,
+            "--sync_every", "2000",
         ]
     )
-
-    # 5. 打包成单份 tar 备份到 Google Drive（避开 Drive 小文件限速，断连秒恢复）
-    print(f"[Backup] Archiving {local_cache} -> {drive_tar} ...")
-    os.makedirs(os.path.dirname(drive_tar), exist_ok=True)
-    run_cmd(
-        [
-            "tar",
-            "-cf",
-            drive_tar,
-            "-C",
-            os.path.dirname(local_cache),
-            os.path.basename(local_cache),
-        ]
-    )
-    print(f"[Backup] Saved single-file cache archive: {drive_tar}")
 
 
 def main():

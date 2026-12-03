@@ -4,7 +4,8 @@ import json
 import math
 import os
 import random
-from typing import Dict, List, Tuple
+import subprocess
+from typing import Dict, List, Set, Tuple
 
 import torch
 
@@ -189,6 +190,20 @@ class StreamingEncoderExtractor:
             return chunk_feats, chunk_energies
 
 
+def sync_dir_to_tar(local_dir: str, sync_tar: str):
+    """原子化打包备份到 Google Drive（先写 .tmp 再替换，断连绝不损坏旧 tar）"""
+    if not sync_tar:
+        return
+    os.makedirs(os.path.dirname(sync_tar), exist_ok=True)
+    tmp_tar = sync_tar + ".tmp"
+    subprocess.run(
+        ["tar", "-cf", tmp_tar, "-C", os.path.dirname(local_dir), os.path.basename(local_dir)],
+        check=True,
+    )
+    os.replace(tmp_tar, sync_tar)
+    print(f"\n[Checkpoint] Synced cache snapshot to {sync_tar}", flush=True)
+
+
 def process_split(
     aishell_dir: str,
     split: str,
@@ -197,10 +212,12 @@ def process_split(
     out_dir: str,
     chunk_ms: int,
     max_samples: int,
+    sync_tar: str = "",
+    sync_every: int = 2000,
 ):
     wav_pattern = os.path.join(aishell_dir, "wav", split, "**", "*.wav")
     wav_files = sorted(glob.glob(wav_pattern, recursive=True))
-    # 固定随机种子打乱，确保子集均匀覆盖所有 340 位说话人与全部话题（避免只抽到前 4 个说话人过拟合）
+    # 固定随机种子打乱，确保子集均匀覆盖所有 340 位说话人与全部话题
     rng = random.Random(42)
     rng.shuffle(wav_files)
     if max_samples > 0:
@@ -210,12 +227,31 @@ def process_split(
     os.makedirs(split_feat_dir, exist_ok=True)
     manifest_path = os.path.join(out_dir, f"{split}.jsonl")
 
-    kept = 0
+    # 断点续抽：读取已有 manifest 中已落盘的有效 utt_id
+    done_ids: Set[str] = set()
+    if os.path.exists(manifest_path):
+        with open(manifest_path, "r", encoding="utf-8") as f:
+            for line in f:
+                if not line.strip():
+                    continue
+                try:
+                    rec = json.loads(line)
+                    if os.path.exists(rec.get("feat_path", "")):
+                        done_ids.add(rec["utt_id"])
+                except Exception:
+                    continue
+
+    if len(done_ids) > 0:
+        print(f"[Resume] {split}: found {len(done_ids)} already extracted utterances, resuming...")
+
+    kept = len(done_ids)
+    newly_added = 0
     from tqdm import tqdm
-    with open(manifest_path, "w", encoding="utf-8") as mf:
+
+    with open(manifest_path, "a", encoding="utf-8") as mf:
         for wav_path in tqdm(wav_files, desc=f"Preparing {split}"):
             utt_id = os.path.splitext(os.path.basename(wav_path))[0]
-            if utt_id not in transcripts:
+            if utt_id in done_ids or utt_id not in transcripts:
                 continue
             text = transcripts[utt_id]
             chunks, energies = extractor.extract_chunks(wav_path, chunk_ms=chunk_ms)
@@ -233,9 +269,18 @@ def process_split(
                 "chunk_texts": chunk_texts,
             }
             mf.write(json.dumps(record, ensure_ascii=False) + "\n")
+            done_ids.add(utt_id)
             kept += 1
+            newly_added += 1
 
-    print(f"[Done] {split}: saved {kept} utterances to {manifest_path}")
+            if sync_tar and sync_every > 0 and (newly_added % sync_every == 0):
+                mf.flush()
+                sync_dir_to_tar(out_dir, sync_tar)
+
+    if sync_tar and newly_added > 0:
+        sync_dir_to_tar(out_dir, sync_tar)
+
+    print(f"[Done] {split}: total {kept} utterances saved to {manifest_path} (+{newly_added} new)")
 
 
 def main():
@@ -247,6 +292,8 @@ def main():
     parser.add_argument("--max_train", type=int, default=5000, help="MVP subset size (0 for all 120k)")
     parser.add_argument("--max_dev", type=int, default=500, help="Dev subset size (0 for all)")
     parser.add_argument("--max_test", type=int, default=500, help="Test subset size (0 for all)")
+    parser.add_argument("--sync_tar", type=str, default="", help="Optional Drive tar path for periodic backup")
+    parser.add_argument("--sync_every", type=int, default=2000, help="Sync tar every N new utterances")
     args = parser.parse_args()
 
     os.makedirs(args.out_dir, exist_ok=True)
@@ -255,9 +302,18 @@ def main():
     transcripts = load_aishell_transcripts(trans_path)
     extractor = StreamingEncoderExtractor(backend=args.backend, device=device)
 
-    process_split(args.aishell_dir, "train", transcripts, extractor, args.out_dir, args.chunk_ms, args.max_train)
-    process_split(args.aishell_dir, "dev", transcripts, extractor, args.out_dir, args.chunk_ms, args.max_dev)
-    process_split(args.aishell_dir, "test", transcripts, extractor, args.out_dir, args.chunk_ms, args.max_test)
+    process_split(
+        args.aishell_dir, "train", transcripts, extractor, args.out_dir,
+        args.chunk_ms, args.max_train, args.sync_tar, args.sync_every
+    )
+    process_split(
+        args.aishell_dir, "dev", transcripts, extractor, args.out_dir,
+        args.chunk_ms, args.max_dev, args.sync_tar, args.sync_every
+    )
+    process_split(
+        args.aishell_dir, "test", transcripts, extractor, args.out_dir,
+        args.chunk_ms, args.max_test, args.sync_tar, args.sync_every
+    )
 
 
 if __name__ == "__main__":
