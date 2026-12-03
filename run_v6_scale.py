@@ -59,21 +59,25 @@ def ensure_aishell_and_cache(
             print(f"[Cache] Restored successfully to {local_cache}")
             return
 
-    # 3. 确保 AISHELL-1 原始音频已下载解压到本地 SSD
+    # 3. 确保 AISHELL-1 原始音频已通过 HuggingFace CDN 高速下载解压到本地 SSD（100~300 MB/s）
     if not os.path.exists(os.path.join(aishell_dir, "wav", "train")):
-        print("[Data] Downloading AISHELL-1 with 16-thread aria2c...")
-        dl_cmd = (
-            "apt-get -qq update && apt-get -qq install -y aria2 && "
-            "mkdir -p /content/data && "
-            "aria2c -c -x 16 -s 16 --connect-timeout=15 --timeout=30 --summary-interval=15 --console-log-level=warn "
-            "-d /content/data -o data_aishell.tgz "
-            "https://us.openslr.org/resources/33/data_aishell.tgz "
-            "https://openslr.elda.org/resources/33/data_aishell.tgz "
-            "https://openslr.magicdatatech.com/resources/33/data_aishell.tgz && "
-            "tar -xzf /content/data/data_aishell.tgz -C /content/data/ && "
-            "cd /content/data/data_aishell/wav && for f in *.tar.gz; do tar -xzf \"$f\" && rm -f \"$f\"; done"
+        print("[Data] Downloading AISHELL/AISHELL-1 from HuggingFace Hub (fast CDN)...")
+        os.makedirs("/content/data", exist_ok=True)
+        from huggingface_hub import snapshot_download
+
+        snapshot_download(
+            repo_id="AISHELL/AISHELL-1",
+            repo_type="dataset",
+            local_dir="/content/data",
+            allow_patterns=["data_aishell/**"],
         )
-        run_cmd(dl_cmd, shell=True)
+        # 若 wav 目录下仍是子压缩包 *.tar.gz，自动批量解压
+        wav_dir = os.path.join(aishell_dir, "wav")
+        if os.path.exists(wav_dir) and not os.path.exists(os.path.join(wav_dir, "train")):
+            run_cmd(
+                f'cd "{wav_dir}" && for f in *.tar.gz; do [ -e "$f" ] && tar -xzf "$f" && rm -f "$f"; done',
+                shell=True,
+            )
 
     # 4. 提取 30,000 条流式 Paraformer 特征到本地高速 SSD（保留已修复的能量对齐，严格单变量）
     prep_script = os.path.join(REPO_DIR, "src", "prepare_aishell.py")
