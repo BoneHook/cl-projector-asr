@@ -253,6 +253,13 @@ class StatefulMergeProjector(nn.Module):
             # 零偏置初始化使初始 p≈0.5（截断 G_max=4 几何分布期望组长≈1.875，初始帧率≈0.27，自然贴近 Config A 的 0.2797）
             nn.init.zeros_(self.scorer_fc2.bias)
 
+        # 3.5. 独立内容注意力池化 + 组内保序位置门控（与 emit_logits 彻底解耦，防止 logit_0 < 0 抹除早帧）
+        self.pos_scale = nn.Parameter(torch.zeros(max_group_size, d_proj))
+        self.pos_bias = nn.Parameter(torch.zeros(max_group_size, d_proj))
+        self.pool_score = nn.Linear(d_proj, 1)
+        nn.init.zeros_(self.pool_score.weight)
+        nn.init.zeros_(self.pool_score.bias)
+
         # 4. 映射到 LLM 词嵌入空间（对齐 Qwen 嵌入初始尺度 std=0.02）
         self.out_proj = nn.Sequential(
             nn.LayerNorm(d_proj),
@@ -285,17 +292,23 @@ class StatefulMergeProjector(nn.Module):
         trigger_prob: Optional[torch.Tensor],
     ) -> torch.Tensor:
         """
-        将当前组 (1..4 个 2x 声学状态) 聚合成 1 个连续声学 token：
-        - 组内使用打分器 logits 的 softmax 加权平均（k>1 时打分器直接收到 ASR 梯度）；
-        - 乘以 Straight-Through 门控因子 `1 + (p - p.detach())`（即使 k=1 时打分器也能收到直接 ASR 梯度！）。
+        将当前组 (1..4 个 2x 声学状态) 保序聚合成 1 个连续声学 token：
+        - 组内先做相对位置门控调制 (1 + pos_scale[i]) * u_i + pos_bias[i]，打破置换不变性、保留先后时序；
+        - 使用独立于 emit_logits 的内容注意力头 pool_score 做 softmax 池化（彻底避免非发射步 logit_0 < 0 抹除早帧）；
+        - 乘以 Straight-Through 门控因子 `1 + (p - p.detach())`（将 ASR 梯度直接传回 emit scorer）。
         """
+        k = len(grp_feats)
         stacked = torch.stack(grp_feats, dim=0)  # [k, d_proj]
-        if len(grp_logits) == len(grp_feats) and len(grp_feats) > 1:
-            logits_t = torch.stack(grp_logits, dim=0)  # [k]
-            weights = F.softmax(logits_t, dim=0).unsqueeze(-1)  # [k, 1]
-            merged = (stacked * weights).sum(dim=0)
+        pos_s = self.pos_scale[:k].to(dtype=stacked.dtype)
+        pos_b = self.pos_bias[:k].to(dtype=stacked.dtype)
+        pos_modulated = stacked * (1.0 + pos_s) + pos_b  # [k, d_proj]
+
+        if k > 1:
+            pool_logits = self.pool_score(pos_modulated).squeeze(-1)  # [k]
+            weights = F.softmax(pool_logits, dim=0).unsqueeze(-1)     # [k, 1]
+            merged = (pos_modulated * weights).sum(dim=0)
         else:
-            merged = stacked.mean(dim=0)
+            merged = pos_modulated.squeeze(0)
 
         if trigger_prob is not None:
             # Straight-Through: 前向值严格为 1.0，反向把 ASR 梯度直接传回 trigger_prob (scorer)
