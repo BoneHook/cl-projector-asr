@@ -142,6 +142,7 @@ class StatefulCausalConv2x(nn.Module):
         h_chunk: torch.Tensor,          # [L_c, d_enc]
         conv_state: Tuple[torch.Tensor, int],
         is_final: bool = False,
+        flush_chunk: bool = False,
     ) -> Tuple[torch.Tensor, List[int], Tuple[torch.Tensor, int]]:
         buf, total_seen = conv_state
         L_c = h_chunk.size(0)
@@ -175,14 +176,15 @@ class StatefulCausalConv2x(nn.Module):
         else:
             new_buf = cat
 
-        # 若为句末且还残留 1 个未消耗的奇数尾帧（此时 len(new_buf) == 3），右补 1 帧零吐出最后一步
-        if is_final and new_total_seen > 0 and new_buf.size(0) == (self.kernel_size - 1):
+        # 若为句末（或启用块末零扣帧 flush_chunk）且还残留 1 个未消耗的奇数尾帧（此时 len(new_buf) == 3），
+        # 右补 1 帧零立即吐出最后一步，并保留末尾 2 帧真实历史给下一块当跨块因果上下文
+        if (is_final or flush_chunk) and new_total_seen > 0 and new_buf.size(0) == (self.kernel_size - 1):
             tail_win = torch.cat([new_buf, new_buf.new_zeros((1, new_buf.size(1)))], dim=0)
             y_tail = self.conv(tail_win.unsqueeze(0).transpose(1, 2)).transpose(1, 2).squeeze(0)
             y_tail = self.act_norm(y_tail)
             outs.append(y_tail)
             timestamps.append(new_total_seen - 1)
-            new_buf = new_buf[1:]  # 保持长度为 2
+            new_buf = new_buf[1:]  # 保持长度为 2（末尾 2 帧真实历史）
 
         if len(outs) > 0:
             y_all = torch.cat(outs, dim=0)
@@ -355,9 +357,9 @@ class StatefulMergeProjector(nn.Module):
             x_b = h_chunk[b, :cur_len, :]
             st_b = state[b]
 
-            # Step 1: 严格逐点等价的 2x 有状态因果卷积
+            # Step 1: 2x 有状态因果卷积（跨块保留末尾 2 帧真实左上下文，同时块末零扣帧 flush_chunk=True）
             u_seq, _, new_conv_state = self.causal_conv.forward_chunk_single(
-                x_b, st_b["conv_state"], is_final=is_final
+                x_b, st_b["conv_state"], is_final=is_final, flush_chunk=True
             )
 
             # Step 2: 可选 FiLM 语义反馈调制（closed_loop_scorer_only 跳过 FiLM，仅将 fb_b 传入打分器）
@@ -373,7 +375,7 @@ class StatefulMergeProjector(nn.Module):
                 fb_b = None
                 u_mod = u_seq
 
-            # Step 3: 逐个 2x 状态归组（确保每个有效状态恰好进入 1 组，无丢帧，最多等 max_group_size-1 步）
+            # Step 3: 块内动态 1..4 步归组 + 块末零扣帧吐出（确保当前块全部声学证据在预测 Text_c 前送达 LLM）
             grp_feats: List[torch.Tensor] = list(st_b["grp_feats"])
             grp_logits: List[torch.Tensor] = list(st_b["grp_logits"])
             tokens_b: List[torch.Tensor] = []
@@ -381,20 +383,20 @@ class StatefulMergeProjector(nn.Module):
             M = u_mod.size(0)
             for t in range(M):
                 u_t = u_mod[t]
-                is_last_step = is_final and (t == M - 1)
+                is_chunk_end = (t == M - 1)
                 cur_grp_len = len(grp_feats) + 1  # 加入 u_t 后的组长度 in [1..max_group_size]
 
                 if not self.dynamic_merge:
-                    # Config B: 固定 2 步合并
+                    # Config B: 固定 2 步合并 + 块末零扣帧
                     grp_feats.append(u_t)
-                    if cur_grp_len >= self.fixed_group_size or is_last_step:
+                    if cur_grp_len >= self.fixed_group_size or is_chunk_end:
                         k = len(grp_feats)
                         tokens_b.append(self._emit_group(grp_feats, [], None))
                         wait_steps.append(k - 1)
                         group_sizes.append(k)
                         grp_feats = []
                 else:
-                    # Config C / D: 动态 1..4 步合并
+                    # Config C / D: 块内动态 1..4 步合并 + 块末零扣帧
                     len_idx = torch.tensor(
                         min(cur_grp_len, self.max_group_size), dtype=torch.long, device=device
                     )
@@ -410,11 +412,11 @@ class StatefulMergeProjector(nn.Module):
                     grp_feats.append(u_t)
                     grp_logits.append(logit_t)
 
-                    # 硬门控触发条件：打分器 >= emit_threshold 或 达到最大等待上限 (4 步) 或 句末强制吐出
+                    # 硬门控触发条件：打分器 >= emit_threshold 或 达到最大等待上限 (4 步) 或 块末强制吐出（0ms 扣帧）
                     should_emit = (
                         (float(prob_t.item()) >= emit_threshold)
                         or (cur_grp_len >= self.max_group_size)
-                        or is_last_step
+                        or is_chunk_end
                     )
                     # Straight-Through 实际发射指示器：前向值严格等于真实二值发射 (0/1)，反向梯度传给 prob_t
                     hard_val = 1.0 if should_emit else 0.0

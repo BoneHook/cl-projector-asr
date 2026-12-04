@@ -184,8 +184,8 @@ def test_all_4_configs_end_to_end():
         gen = model.generate_streaming(prompt_ids, enc_batch[0], max_new_tokens_per_chunk=5)
         assert gen["total_frames"] == 28
         if mode != "fixed":
-            # 严格验收：28 帧经 2x 卷积产出 14 个有效状态，每个状态恰好归属 1 组，且每组长度 in [1..4]
-            assert sum(gen["group_sizes"]) == 14, f"[{mode}] sum(group_sizes)={sum(gen['group_sizes'])} != 14"
+            # 严格验收（块末零扣帧）：chunks [9, 10, 9] 经 2x 卷积各产出 ceil(L/2) = [5, 5, 5] 共 15 个状态，每个状态恰好归属 1 组
+            assert sum(gen["group_sizes"]) == 15, f"[{mode}] sum(group_sizes)={sum(gen['group_sizes'])} != 15"
             assert all(1 <= g <= 4 for g in gen["group_sizes"]), f"[{mode}] invalid group sizes: {gen['group_sizes']}"
             assert all(0 <= w <= 3 for w in gen["wait_steps"]), f"[{mode}] wait > 3: {gen['wait_steps']}"
 
@@ -241,8 +241,8 @@ def test_zero_emit_chunk_defers_text_and_feedback():
         budget_lambda=10.0,
     )
     prompt_ids = torch.tensor([1, 2], dtype=torch.long)
-    # Chunk 0 仅 1 帧 -> 2x 因果卷积在非末块产出 0 个状态 -> 必为零发射块
-    enc_batch = [[torch.randn(1, 16), torch.randn(7, 16)]]
+    # Chunk 0 为空块 (0 帧) -> 产出 0 个状态 -> 必为零发射块，验证文本顺延与反馈冻结
+    enc_batch = [[torch.randn(0, 16), torch.randn(7, 16)]]
     txt_batch = [[torch.tensor([10, 11]), torch.tensor([12, 13])]]
     out = model(prompt_ids, enc_batch, txt_batch)
     assert abs(float(out["skip_rate"].item()) - 0.5) < 1e-6, f"Expected chunk 0 deferred, got skip_rate={out['skip_rate']}"
