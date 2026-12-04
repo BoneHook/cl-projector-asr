@@ -69,17 +69,52 @@ def align_text_to_chunks_by_energy(
     return chunk_texts
 
 
+def align_text_to_chunks_by_fa_timestamps(
+    text: str,
+    fa_end_ms_list: List[float],
+    chunk_audio_end_ms: List[float],
+) -> List[str]:
+    """
+    严格因果的 fa-zh 字级时间戳分块对齐：
+    每个参考字分配到第一个满足 chunk_audio_end_ms[c] >= fa_end_ms 的块中（末块兜底），
+    保证模型一定是听完该字完整发音后才监督输出（0% 提前监督），且拼接严格等于 text。
+    """
+    num_chunks = len(chunk_audio_end_ms)
+    if num_chunks == 0:
+        return []
+    if len(text) == 0:
+        return [""] * num_chunks
+
+    chunk_chars: List[List[str]] = [[] for _ in range(num_chunks)]
+    for ch, ed_ms in zip(text, fa_end_ms_list):
+        placed = False
+        for c_idx, c_end in enumerate(chunk_audio_end_ms):
+            if ed_ms <= c_end:
+                chunk_chars[c_idx].append(ch)
+                placed = True
+                break
+        if not placed:
+            chunk_chars[-1].append(ch)
+
+    chunk_texts = ["".join(cs) for cs in chunk_chars]
+    assert "".join(chunk_texts) == text, f"FA alignment invariant violated: {chunk_texts} vs {text}"
+    return chunk_texts
+
+
 class StreamingEncoderExtractor:
     """
-    封装流式语音编码器特征提取：
-    - backend='funasr': 使用 FunASR 原生中文流式 Paraformer Encoder（推荐，学术界认可度高）
-    - backend='fbank': 极速 80 维 Mel-Fbank（本地调试或无网络测试备用）
+    封装已核验的流式语音编码器特征提取：
+    - backend='funasr': 使用 FunASR 官方在线流式接口 init_cache + encoder.forward_chunk
+      (chunk_size=[0, 10, 5], encoder_chunk_look_back=4 -> 600ms 步进 + 300ms 右看窗口，
+       严格 1:1 切出无重复的有效中心帧，总帧数恒等于 LFR total_frames！)
+    - backend='fbank': 轻量 80 维 Mel-Fbank（本地调试备用）
     """
 
     def __init__(self, backend: str = "funasr", device: str = "cuda"):
         self.backend = backend
         self.device = device
         self.d_enc = 80
+        self.chunk_size = [0, 10, 5]  # left=0, center=10 (600ms), right_lookahead=5 (300ms)
 
         if backend == "funasr":
             from funasr import AutoModel
@@ -102,8 +137,8 @@ class StreamingEncoderExtractor:
     def extract_chunks(
         self,
         wav_path: str,
-        chunk_ms: int = 640,
-    ) -> Tuple[List[torch.Tensor], List[float]]:
+        chunk_ms: int = 600,
+    ) -> Tuple[List[torch.Tensor], List[float], List[float]]:
         import soundfile as sf
         import torchaudio
         wav, sr = sf.read(wav_path, dtype="float32")
@@ -114,11 +149,10 @@ class StreamingEncoderExtractor:
             wav_t = torchaudio.functional.resample(wav_t, sr, 16000)
             sr = 16000
 
-        chunk_samples = int(sr * chunk_ms / 1000)
-        num_chunks = max(1, math.ceil(wav_t.numel() / chunk_samples))
+        audio_ms = 1000.0 * wav_t.numel() / sr
 
         if self.backend == "funasr":
-            # FunASR WavFrontendOnline 的内部 cache 在 CPU 上，因此先在 CPU 提取 Fbank，再送 GPU 跑流式 Encoder
+            # FunASR WavFrontendOnline 在 CPU 提取整句 LFR 特征 (60ms/帧)，再逐块喂入有状态 forward_chunk
             speech_cpu = wav_t.unsqueeze(0).cpu()
             speech_lengths_cpu = torch.tensor([wav_t.numel()], dtype=torch.long)
             try:
@@ -129,36 +163,55 @@ class StreamingEncoderExtractor:
                 feats, feats_lengths = self.frontend(speech_cpu, speech_lengths_cpu)
 
             feats = feats.to(self.device)
-            feats_lengths = feats_lengths.to(self.device)
-            # Paraformer frontend 经过 LFR (6x下采样 -> 60ms/帧)
             total_frames = int(feats_lengths[0].item())
-            frames_per_chunk = max(1, int(round(chunk_ms / 60.0)))
+            step_frames = self.chunk_size[1]      # 10 LFR 帧 = 600ms
+            lookahead = self.chunk_size[2]        # 5 LFR 帧 = 300ms
 
             cache = {}
+            self.inner_model.init_cache(
+                cache,
+                chunk_size=self.chunk_size,
+                encoder_chunk_look_back=4,
+                decoder_chunk_look_back=1,
+                **self.model.kwargs,
+            )
+            enc_cache = cache["encoder"]
+
             chunk_feats: List[torch.Tensor] = []
             chunk_energies: List[float] = []
+            chunk_audio_end_ms: List[float] = []
 
-            for start in range(0, total_frames, frames_per_chunk):
-                end = min(total_frames, start + frames_per_chunk)
+            for c_idx, start in enumerate(range(0, total_frames, step_frames)):
+                end = min(total_frames, start + step_frames)
                 sub_f = feats[:, start:end, :]
                 sub_len = torch.tensor([end - start], dtype=torch.long, device=self.device)
                 is_final = (end >= total_frames)
 
-                try:
-                    # FunASR Streaming Paraformer Encoder 原生流式接口
-                    enc_res = self.inner_model.encoder(
-                        sub_f,
-                        sub_len,
-                        cache=cache,
-                        is_final=is_final,
-                    )
-                except TypeError:
-                    # 兼容不同 FunASR 版本签名
-                    enc_res = self.inner_model.encoder(sub_f, sub_len)
+                enc_res = self.inner_model.encoder.forward_chunk(
+                    sub_f, sub_len, cache=enc_cache, is_final=is_final
+                )
+                enc_out = enc_res[0] if isinstance(enc_res, (tuple, list)) else enc_res  # [1, L_out, 512]
 
-                enc_out = enc_res[0] if isinstance(enc_res, (tuple, list)) else enc_res
-                chunk_feats.append(enc_out.squeeze(0).half().cpu())  # [L_c, 512]
-                # 用对应波形段 RMS 作为能量估计
+                # 严格 1:1 切出有效无重复中心帧：
+                # - 第 0 块前 5 帧为 init_cache 零填充，若非末块取 [5 : 5 + in_len - 5] = [5 : in_len]，若同时是末块取 [5 :]
+                # - 中间块前 5 帧是上一块残留的 lookahead 帧，取 [0 : in_len]（恰好 10 帧）
+                # - 末块取全部有效帧 [0 : L_out]（把最后 5 帧 lookahead 尾帧一起吐出）
+                in_len = end - start
+                if c_idx == 0 and is_final:
+                    valid_out = enc_out[:, lookahead:, :]
+                elif c_idx == 0:
+                    valid_out = enc_out[:, lookahead : lookahead + max(in_len - lookahead, 1), :]
+                elif is_final:
+                    valid_out = enc_out
+                else:
+                    valid_out = enc_out[:, :in_len, :]
+
+                chunk_feats.append(valid_out.squeeze(0).half().cpu())
+
+                # 本块实际已看到的音频右边界时间（毫秒）
+                cur_end_ms = audio_ms if is_final else min(end * 60.0, audio_ms)
+                chunk_audio_end_ms.append(cur_end_ms)
+
                 s_wav = int(start * 0.06 * sr)
                 e_wav = min(wav_t.numel(), int(end * 0.06 * sr))
                 seg_wav = wav_t[s_wav:e_wav]
@@ -166,29 +219,29 @@ class StreamingEncoderExtractor:
                 chunk_energies.append(rms)
 
             self.d_enc = chunk_feats[0].size(-1)
-            return chunk_feats, chunk_energies
+            return chunk_feats, chunk_energies, chunk_audio_end_ms
 
         else:
-            # 轻量 Fbank 模式（10ms 帧移 -> 4x 拼接成 40ms/帧）
             fbank = torchaudio.compliance.kaldi.fbank(
                 wav_t.unsqueeze(0),
                 num_mel_bins=80,
                 sample_frequency=16000,
                 frame_length=25.0,
                 frame_shift=10.0,
-            )  # [T, 80]
+            )
             frames_per_chunk = max(1, int(round(chunk_ms / 10.0)))
-            chunk_feats = []
-            chunk_energies = []
+            chunk_feats, chunk_energies, chunk_audio_end_ms = [], [], []
             for start in range(0, fbank.size(0), frames_per_chunk):
                 end = min(fbank.size(0), start + frames_per_chunk)
                 chunk_feats.append(fbank[start:end, :].half().cpu())
+                is_final = (end >= fbank.size(0))
+                chunk_audio_end_ms.append(audio_ms if is_final else min(end * 10.0, audio_ms))
                 s_wav = int(start * 0.01 * sr)
                 e_wav = min(wav_t.numel(), int(end * 0.01 * sr))
                 seg_wav = wav_t[s_wav:e_wav]
                 rms = float(seg_wav.pow(2).mean().sqrt().item()) if seg_wav.numel() > 0 else 0.0
                 chunk_energies.append(rms)
-            return chunk_feats, chunk_energies
+            return chunk_feats, chunk_energies, chunk_audio_end_ms
 
 
 def sync_dir_to_tar(local_dir: str, sync_tar: str):
@@ -255,7 +308,7 @@ def process_split(
             if utt_id in done_ids or utt_id not in transcripts:
                 continue
             text = transcripts[utt_id]
-            chunks, energies = extractor.extract_chunks(wav_path, chunk_ms=chunk_ms)
+            chunks, energies, chunk_audio_end_ms = extractor.extract_chunks(wav_path, chunk_ms=chunk_ms)
             chunk_texts = align_text_to_chunks_by_energy(text, energies)
 
             feat_path = os.path.join(split_feat_dir, f"{utt_id}.pt")
@@ -266,6 +319,7 @@ def process_split(
                 "feat_path": feat_path,
                 "d_enc": int(chunks[0].size(-1)),
                 "num_chunks": len(chunks),
+                "chunk_audio_end_ms": [round(x, 1) for x in chunk_audio_end_ms],
                 "text": text,
                 "chunk_texts": chunk_texts,
             }

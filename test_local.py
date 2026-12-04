@@ -10,7 +10,7 @@ import torch.nn.functional as F
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "src"))
 
 from metrics import compute_streaming_metrics, compute_wait_stats
-from prepare_aishell import align_text_to_chunks_by_energy
+from prepare_aishell import align_text_to_chunks_by_energy, align_text_to_chunks_by_fa_timestamps
 from projectors import StatefulCausalConv2x, compute_budget_loss
 from streaming_asr_model import StreamingSpeechLLM
 
@@ -265,7 +265,10 @@ def test_chunk_alignment_no_tail_duplication():
         chunks = align_text_to_chunks_by_energy(text, energies)
         assert "".join(chunks) == text, f"Mismatch for {text}, {energies}: {chunks}"
     assert align_text_to_chunks_by_energy("甲乙丙丁", [1.0, 1.0]) == ["甲乙", "丙丁"]
-    print("[PASS] align_text_to_chunks_by_energy zero tail-duplication verified!")
+    # 验证 fa-zh 严格因果时间戳分配（0% 提前监督 + 拼接严格等于原文）
+    fa_chunks = align_text_to_chunks_by_fa_timestamps("甲乙丙丁", [250.0, 580.0, 910.0, 1450.0], [600.0, 1200.0, 1800.0])
+    assert fa_chunks == ["甲乙", "丙", "丁"] and "".join(fa_chunks) == "甲乙丙丁"
+    print("[PASS] align_text_to_chunks_by_energy & fa_timestamps zero tail-duplication verified!")
 
 
 if __name__ == "__main__":
