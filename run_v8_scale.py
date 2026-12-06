@@ -82,14 +82,15 @@ def ensure_openslr_aishell():
     wav_dir = DATA_ROOT / "wav"
 
     # 若已存在至少 100,000 条 WAV 且转录文件就绪，直接跳过下载与解压
-    if transcript_path.exists() and wav_dir.exists():
-        existing_wavs = list(wav_dir.rglob("*.wav"))
-        if len(existing_wavs) >= 100000:
-            print(f"[Data] OpenSLR AISHELL-1 ready ({len(existing_wavs)} wavs under {wav_dir}).")
-            return
+    existing_wavs = list(wav_dir.rglob("*.wav")) if wav_dir.exists() else []
+    if transcript_path.exists() and len(existing_wavs) >= 100000:
+        print(f"[Data] OpenSLR AISHELL-1 ready ({len(existing_wavs)} wavs under {wav_dir}).")
+        return
 
     DATA_ROOT.parent.mkdir(parents=True, exist_ok=True)
-    if not transcript_path.exists():
+    inner_tars = sorted(wav_dir.glob("*.tar.gz")) if wav_dir.exists() else []
+    # 若转录缺失，或现有 WAV 不足 100k 且没有待解压的说话人压缩包（例如复用了旧 v7 部分目录），拉取完整 OpenSLR33
+    if not transcript_path.exists() or (len(existing_wavs) < 100000 and len(inner_tars) == 0):
         print(f"[Data] Downloading OpenSLR 33 full AISHELL-1 -> {TGZ_PATH} (resumable curl)...")
         subprocess.run(
             ["curl", "-L", "-C", "-", "--retry", "5", "--retry-delay", "3", "-sS", "-o", str(TGZ_PATH), OPENSLR_URL],
@@ -98,9 +99,7 @@ def ensure_openslr_aishell():
         print(f"[Data] Extracting {TGZ_PATH} -> {DATA_ROOT.parent} ...")
         with tarfile.open(TGZ_PATH, "r:gz") as tf:
             tf.extractall(DATA_ROOT.parent)
-
-    # 解压内部 data_aishell/wav/*.tar.gz（递归兼容 wav/train/S0002 等目录结构）
-    inner_tars = sorted(wav_dir.glob("*.tar.gz")) if wav_dir.exists() else []
+        inner_tars = sorted(wav_dir.glob("*.tar.gz")) if wav_dir.exists() else []
     if inner_tars:
         print(f"[Data] Extracting {len(inner_tars)} inner speaker archives under {wav_dir} ...")
         for gz in tqdm(inner_tars, desc="Extract speakers"):
@@ -230,12 +229,15 @@ def build_or_load_split(transcripts: Dict[str, str]) -> Dict:
     """固化并严格核验 30,000 / 300 / 500 / 500 唯一 utt_id 的说话人互斥名单"""
     if SPLIT_JSON.exists():
         data = json.loads(SPLIT_JSON.read_text(encoding="utf-8"))
+        # 兼容旧版未显式存 train_ids/dev_ids 的 split 文件
+        data.setdefault("train_ids", [Path(p).stem for p in data["train"]])
+        data.setdefault("dev_ids", [Path(p).stem for p in data["dev"]])
         assert len(set(data["train_ids"])) == MAX_TRAIN
         assert len(set(data["dev_ids"])) == MAX_DEV
         assert len(set(data["test_fresh_ids"])) == MAX_TEST_FRESH
         assert len(set(data["test_overlap_ids"])) == MAX_TEST_OVERLAP
         print(
-            f"[Split] Loaded verified frozen split {SPLIT_JSON}: "
+            f"[Split] Loaded verified frozen split {SPLIT_JSON} ({data.get('overlap_source', 'unknown')}): "
             f"train={len(data['train_ids'])}, dev={len(data['dev_ids'])}, "
             f"test_fresh={len(data['test_fresh_ids'])}, test_overlap={len(data['test_overlap_ids'])}"
         )
@@ -456,23 +458,38 @@ def prepare_fa_cache(split_data: Dict, transcripts: Dict[str, str]):
     feats_dir = CACHE_DIR / "feats"
     feats_dir.mkdir(parents=True, exist_ok=True)
 
-    # 严格验收缓存完整度：dev/test 必须 100% 匹配冻结名单，train 允许 <= 0.5% 坏音跳过
-    expected = {
-        "train": (len(split_data["train"]), int(len(split_data["train"]) * 0.995)),
-        "dev": (len(split_data["dev"]), len(split_data["dev"])),
+    # 严格按 utt_id 核齐冻结名单（而非仅数行数）：dev/test 必须 100% 集合一致，train 允许 <= 0.5% 坏音跳过但零脏数据
+    expected_sets = {
+        "train": (set(split_data["train_ids"]), int(len(split_data["train_ids"]) * 0.995)),
+        "dev": (set(split_data["dev_ids"]), len(split_data["dev_ids"])),
         "test": (
-            len(split_data["test_fresh"]) + len(split_data["test_overlap"]),
-            len(split_data["test_fresh"]) + len(split_data["test_overlap"]),
+            set(split_data["test_fresh_ids"]) | set(split_data["test_overlap_ids"]),
+            len(split_data["test_fresh_ids"]) + len(split_data["test_overlap_ids"]),
         ),
     }
     all_ready = True
-    for sp, (_, min_n) in expected.items():
+    for sp, (exp_ids, min_n) in expected_sets.items():
         mf = CACHE_DIR / f"{sp}.jsonl"
-        if not mf.exists() or sum(1 for l in mf.read_text(encoding="utf-8").splitlines() if l.strip()) < min_n:
+        if not mf.exists():
+            all_ready = False
+            break
+        actual_ids = set()
+        for l in mf.read_text(encoding="utf-8").splitlines():
+            if l.strip():
+                r = json.loads(l)
+                if os.path.exists(r.get("feat_path", "")):
+                    actual_ids.add(r["utt_id"])
+        extra_ids = actual_ids - exp_ids
+        if extra_ids:
+            raise RuntimeError(
+                f"[Cache Mismatch] {mf} contains {len(extra_ids)} utt_ids not in frozen {SPLIT_JSON}! "
+                "Please remove stale cache before running v8."
+            )
+        if len(actual_ids) < min_n:
             all_ready = False
             break
     if all_ready:
-        print(f"[Cache] All v8 30k manifests ready in {CACHE_DIR}, skipping extraction!")
+        print(f"[Cache] All v8 30k manifests strictly verified by utt_id in {CACHE_DIR}, skipping extraction!")
         return
 
     ensure_openslr_aishell()
@@ -539,11 +556,20 @@ def prepare_fa_cache(split_data: Dict, transcripts: Dict[str, str]):
         torch.cuda.empty_cache()
 
 
-def run_train(mode: str, target_rate: float) -> Tuple[Dict, float]:
+def run_train(mode: str, target_rate: float, frozen_test_ids: Set[str]) -> Tuple[Dict, float]:
     res_file = CKPT_DIR / f"results_{mode}.json"
+    pred_file = CKPT_DIR / f"preds_{mode}.jsonl"
     time_file = CKPT_DIR / f"timing_{mode}.json"
     if res_file.exists():
-        print(f"[Skip] Already completed: {res_file}")
+        if not pred_file.exists():
+            raise RuntimeError(f"[Stale Result] {res_file} exists but {pred_file} is missing!")
+        pred_ids = set(load_preds_map(pred_file).keys())
+        if pred_ids != frozen_test_ids:
+            raise RuntimeError(
+                f"[Roster Mismatch] Existing {pred_file} ({len(pred_ids)} utts) does not match "
+                f"frozen test roster ({len(frozen_test_ids)} utts)! Clean {CKPT_DIR} before resuming."
+            )
+        print(f"[Skip] Already completed & verified against frozen test roster ({len(pred_ids)} utts): {res_file}")
         res = json.loads(res_file.read_text(encoding="utf-8"))
         elapsed = json.loads(time_file.read_text(encoding="utf-8"))["elapsed_sec"] if time_file.exists() else 0.0
         return res, elapsed
@@ -692,18 +718,19 @@ def main():
         return
 
     split_data = build_or_load_split(transcripts)
+    frozen_all_set = set(split_data["test_fresh_ids"]) | set(split_data["test_overlap_ids"])
     prepare_fa_cache(split_data, transcripts)
 
     # 1. 先跑 A_fixed，并用 Dev50 实测 avg_token_rate 锁定预算（零测试集泄露！）
-    res_a, t_a = run_train("fixed", target_rate=0.3047)
+    res_a, t_a = run_train("fixed", target_rate=0.3047, frozen_test_ids=frozen_all_set)
     dev_locked_rate = float(res_a["dev50"]["avg_token_rate"])
     print(f"\n[Budget] Locked empirical target_rate={dev_locked_rate:.4f} from A_fixed DEV50 (zero test leakage!)")
 
     # 2. 跑 C_v3 (open_merge)
-    res_c, t_c = run_train("open_merge", target_rate=dev_locked_rate)
+    res_c, t_c = run_train("open_merge", target_rate=dev_locked_rate, frozen_test_ids=frozen_all_set)
 
     # 3. 跑 D1_v3 (closed_loop_scorer_only)
-    res_d1, t_d1 = run_train("closed_loop_scorer_only", target_rate=dev_locked_rate)
+    res_d1, t_d1 = run_train("closed_loop_scorer_only", target_rate=dev_locked_rate, frozen_test_ids=frozen_all_set)
 
     # 汇总官方结果 + GPU 耗时
     print("\n" + "=" * 124)
