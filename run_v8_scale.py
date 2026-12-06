@@ -30,14 +30,14 @@ REPO_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(REPO_DIR))
 sys.path.insert(0, str(REPO_DIR / "src"))
 
+from audit_frontend_and_alignment import parse_fa_timestamps
 from metrics import compute_streaming_metrics, levenshtein_align, normalize_zh_text
 from prepare_aishell import (
-    ForcedAlignerZH,
-    StreamingParaformerExtractor,
+    StreamingEncoderExtractor,
     align_text_to_chunks_by_energy,
     align_text_to_chunks_by_fa_timestamps,
-    load_transcripts,
-    sync_tar_atomic,
+    load_aishell_transcripts,
+    sync_dir_to_tar,
 )
 
 # ================= 可通过环境变量覆盖的超参 =================
@@ -205,8 +205,11 @@ def prepare_fa_cache(split_data: Dict[str, List[str]], transcripts: Dict[str, st
     download_hf_aishell_30k()
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
-    extractor = StreamingParaformerExtractor(device=device, chunk_size=[0, 10, 5])
-    aligner = ForcedAlignerZH(device=device)
+    extractor = StreamingEncoderExtractor(backend="funasr", device=device)
+
+    from funasr import AutoModel
+    print("[Aligner] Loading FunASR fa-zh forced aligner from HuggingFace Hub...")
+    fa_model = AutoModel(model="fa-zh", hub="hf", device=device, disable_update=True)
 
     splits_wavs = {
         "train": [Path(p) for p in split_data["train"]],
@@ -220,7 +223,9 @@ def prepare_fa_cache(split_data: Dict[str, List[str]], transcripts: Dict[str, st
         if mf.exists():
             for line in mf.read_text(encoding="utf-8").splitlines():
                 if line.strip():
-                    existing_ids.add(json.loads(line)["utt_id"])
+                    r = json.loads(line)
+                    if os.path.exists(r.get("feat_path", "")):
+                        existing_ids.add(r["utt_id"])
 
         new_cnt = 0
         fa_fallback = 0
@@ -229,13 +234,14 @@ def prepare_fa_cache(split_data: Dict[str, List[str]], transcripts: Dict[str, st
                 utt_id = wav_path.stem
                 if utt_id in existing_ids:
                     continue
-                text = transcripts.get(utt_id, "")
+                raw_text = transcripts.get(utt_id, "")
+                text = normalize_zh_text(raw_text)
                 if not text:
                     continue
 
                 pt_path = feats_dir / f"{utt_id}.pt"
                 try:
-                    chunk_feats, chunk_energies, chunk_end_ms = extractor.extract_chunks(str(wav_path))
+                    chunk_feats, chunk_energies, chunk_end_ms = extractor.extract_chunks(str(wav_path), chunk_ms=600)
                 except Exception as e:
                     print(f"[Warn] Skip {utt_id}: {e}")
                     continue
@@ -243,37 +249,45 @@ def prepare_fa_cache(split_data: Dict[str, List[str]], transcripts: Dict[str, st
                 if len(chunk_feats) == 0:
                     continue
 
-                torch.save(chunk_feats, str(pt_path))
-                d_enc = int(chunk_feats[0].size(-1))
-                frame_lens = [int(c.size(0)) for c in chunk_feats]
-
-                fa_ts = aligner.align_char_timestamps(str(wav_path), text)
-                if fa_ts is not None:
-                    fa_chunks = align_text_to_chunks_by_fa_timestamps(text, fa_ts, chunk_end_ms)
+                spaced = " ".join(list(text))
+                try:
+                    fa_res = fa_model.generate(input=(str(wav_path), spaced), data_type=("sound", "text"), disable_pbar=True)
+                except Exception:
+                    try:
+                        fa_res = fa_model.generate(input=(str(wav_path), spaced), data_type=("sound", "text"))
+                    except Exception:
+                        fa_res = []
+                aligned = parse_fa_timestamps(fa_res)
+                if len(aligned) == len(text):
+                    fa_end_ms = [ed for _, _, ed in aligned]
+                    fa_chunks = align_text_to_chunks_by_fa_timestamps(text, fa_end_ms, chunk_end_ms)
                 else:
                     fa_chunks = align_text_to_chunks_by_energy(text, chunk_energies)
                     fa_fallback += 1
 
+                torch.save(chunk_feats, str(pt_path))
                 rec = {
                     "utt_id": utt_id,
                     "feat_path": str(pt_path),
-                    "d_enc": d_enc,
-                    "frame_lens": frame_lens,
+                    "d_enc": int(chunk_feats[0].size(-1)),
+                    "num_chunks": len(chunk_feats),
+                    "chunk_audio_end_ms": [round(x, 1) for x in chunk_end_ms],
                     "text": text,
                     "chunk_texts": fa_chunks,
                 }
                 fout.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                existing_ids.add(utt_id)
                 new_cnt += 1
 
                 if SYNC_EVERY > 0 and new_cnt % SYNC_EVERY == 0:
                     fout.flush()
-                    sync_tar_atomic(str(CACHE_DIR), str(SYNC_TAR))
+                    sync_dir_to_tar(str(CACHE_DIR), str(SYNC_TAR))
 
         if new_cnt > 0:
-            sync_tar_atomic(str(CACHE_DIR), str(SYNC_TAR))
-        print(f"[Done] {sp_name}: total={len(existing_ids) + new_cnt} (+{new_cnt} new, fa_fallback={fa_fallback})")
+            sync_dir_to_tar(str(CACHE_DIR), str(SYNC_TAR))
+        print(f"[Done] {sp_name}: total={len(existing_ids)} (+{new_cnt} new, fa_fallback={fa_fallback})")
 
-    del extractor, aligner
+    del extractor, fa_model
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
 
@@ -414,7 +428,7 @@ def main():
     transcript_path = DATA_ROOT / "transcript" / "aishell_transcript_v0.8.txt"
     if not transcript_path.exists():
         download_hf_aishell_30k()
-    transcripts = load_transcripts(str(transcript_path))
+    transcripts = load_aishell_transcripts(str(transcript_path))
 
     split_data = build_or_load_split(transcripts)
     prepare_fa_cache(split_data, transcripts)
