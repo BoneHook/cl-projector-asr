@@ -144,19 +144,21 @@ def index_all_wavs(transcripts: Dict[str, str]) -> Tuple[Dict[str, List[Path]], 
     return spk_to_wavs, utt_to_path
 
 
-def collect_prior_used_history() -> Tuple[Set[str], List[str], Set[str]]:
+def collect_prior_used_history() -> Tuple[Set[str], Set[str], List[str], Set[str]]:
     """
     扫描 Drive 与本地所有历史实验的 manifest / 预测文件（包括 cache_*.tar 中的 .jsonl），
     返回：
-      - prior_used_spks: 历史各轮 (v1..v7) 实际接触过的全部说话人集合
-      - v7_test_ids:     v7 实际评测的 500 条 utt_id（优先读 preds_fixed.jsonl）
+      - prior_used_utts: 历史各轮 (v1..v7) 实际出现过的全部 utt_id 集合（确保 Test-Official-Fresh 零句子重叠）
+      - v7_used_spks:    v7 (train+dev+test) 实际接触过的说话人集合（确保 Test-Official-Fresh 与 v7 零说话人重叠）
+      - v7_test_ids:     v7 实际评测的精确 500 条 utt_id（优先读 preds_fixed.jsonl）
       - v7_dev_spks:     v7 实际验证集说话人集合
     """
-    prior_used_spks: Set[str] = set()
+    prior_used_utts: Set[str] = set()
+    v7_used_spks: Set[str] = set()
     v7_test_ids: List[str] = []
     v7_dev_spks: Set[str] = set()
 
-    def scan_jsonl_lines(lines, target_set: Set[str], collect_ids: List[str] = None):
+    def scan_jsonl_lines(lines, add_v7_spk: bool = False, target_dev_spks: Set[str] = None, collect_ids: List[str] = None):
         for line in lines:
             if not line.strip():
                 continue
@@ -164,7 +166,11 @@ def collect_prior_used_history() -> Tuple[Set[str], List[str], Set[str]]:
                 rec = json.loads(line)
                 uid = rec.get("utt_id", "")
                 if uid:
-                    target_set.add(utt_to_spk(uid))
+                    prior_used_utts.add(uid)
+                    if add_v7_spk:
+                        v7_used_spks.add(utt_to_spk(uid))
+                    if target_dev_spks is not None:
+                        target_dev_spks.add(utt_to_spk(uid))
                     if collect_ids is not None:
                         collect_ids.append(uid)
             except Exception:
@@ -173,7 +179,11 @@ def collect_prior_used_history() -> Tuple[Set[str], List[str], Set[str]]:
     # 1. 优先读取 v7 精确 500 条测试 utt_id
     v7_pred_p = DRIVE_ROOT / "checkpoints_v7_6000" / "fa_zh" / "preds_fixed.jsonl"
     if v7_pred_p.exists():
-        scan_jsonl_lines(v7_pred_p.read_text(encoding="utf-8").splitlines(), prior_used_spks, v7_test_ids)
+        scan_jsonl_lines(
+            v7_pred_p.read_text(encoding="utf-8").splitlines(),
+            add_v7_spk=True,
+            collect_ids=v7_test_ids,
+        )
 
     # 2. 扫描 Drive 和 /content/data 下所有历史 jsonl（排除本轮 v8 目录）
     scan_roots = [DRIVE_ROOT, DATA_ROOT.parent]
@@ -186,10 +196,13 @@ def collect_prior_used_history() -> Tuple[Set[str], List[str], Set[str]]:
                 continue
             try:
                 lines = jf.read_text(encoding="utf-8").splitlines()
+                is_v7 = "v7_6000" in s_path
                 is_v7_dev = ("cache_v7_6000" in s_path) and (jf.name == "dev.jsonl")
-                scan_jsonl_lines(lines, prior_used_spks)
-                if is_v7_dev:
-                    scan_jsonl_lines(lines, v7_dev_spks)
+                scan_jsonl_lines(
+                    lines,
+                    add_v7_spk=is_v7,
+                    target_dev_spks=v7_dev_spks if is_v7_dev else None,
+                )
             except Exception:
                 continue
 
@@ -206,21 +219,22 @@ def collect_prior_used_history() -> Tuple[Set[str], List[str], Set[str]]:
                             if fobj is None:
                                 continue
                             lines = fobj.read().decode("utf-8", errors="ignore").splitlines()
-                            scan_jsonl_lines(lines, prior_used_spks)
-                            if "v7_6000" in tf_path.name and m.name.endswith("/dev.jsonl"):
-                                scan_jsonl_lines(lines, v7_dev_spks)
-                            if not v7_test_ids and "v7_6000" in tf_path.name and m.name.endswith("fa_zh/test.jsonl"):
-                                scan_jsonl_lines(lines, prior_used_spks, v7_test_ids)
+                            is_v7 = "v7_6000" in tf_path.name
+                            scan_jsonl_lines(
+                                lines,
+                                add_v7_spk=is_v7,
+                                target_dev_spks=v7_dev_spks if (is_v7 and m.name.endswith("/dev.jsonl")) else None,
+                                collect_ids=v7_test_ids if (not v7_test_ids and is_v7 and m.name.endswith("fa_zh/test.jsonl")) else None,
+                            )
             except Exception as e:
                 print(f"[Warn] Could not scan {tf_path}: {e}")
 
-    # 去重保序
     v7_test_ids = list(dict.fromkeys(v7_test_ids))
     print(
-        f"[History] Scanned prior experiments: prior_used_spks={len(prior_used_spks)}, "
-        f"v7_test_ids={len(v7_test_ids)}, v7_dev_spks={len(v7_dev_spks)}"
+        f"[History] Scanned prior experiments: prior_used_utts={len(prior_used_utts)}, "
+        f"v7_used_spks={len(v7_used_spks)}, v7_test_ids={len(v7_test_ids)}, v7_dev_spks={len(v7_dev_spks)}"
     )
-    return prior_used_spks, v7_test_ids, v7_dev_spks
+    return prior_used_utts, v7_used_spks, v7_test_ids, v7_dev_spks
 
 
 def sample_wavs_from_speakers(
@@ -255,34 +269,52 @@ def build_or_load_split(transcripts: Dict[str, str]) -> Dict:
 
     ensure_openslr_aishell()
     spk_to_wavs, utt_to_path = index_all_wavs(transcripts)
-    prior_used_spks, v7_test_ids, v7_dev_spks = collect_prior_used_history()
+    prior_used_utts, v7_used_spks, v7_test_ids, v7_dev_spks = collect_prior_used_history()
     all_spks = sorted(spk_to_wavs.keys())
 
-    # 1. Test-v7-Overlap (500): 优先直接复现 v7 实际的 500 条 utt_id
+    # 1. Test-v7-Overlap (500): 优先直接复现 v7 实际的精确 500 条 utt_id
     overlap_wavs: List[Path] = [utt_to_path[u] for u in v7_test_ids if u in utt_to_path]
     if len(overlap_wavs) >= MAX_TEST_OVERLAP:
         overlap_wavs = overlap_wavs[:MAX_TEST_OVERLAP]
         overlap_spks = sorted({utt_to_spk(p.stem) for p in overlap_wavs})
         overlap_source = "exact_v7_test_ids"
     else:
-        # 兜底：若 Drive 上没有 v7 历史记录，取 S0090..S0101（HF 100 包末尾 12 人）
         hf_tail = [s for s in all_spks if "S0090" <= s <= "S0101"]
         overlap_spks = hf_tail[:12] if len(hf_tail) >= 12 else all_spks[-12:]
         overlap_wavs = sample_wavs_from_speakers(overlap_spks, spk_to_wavs, MAX_TEST_OVERLAP, seed=SEED + 3)
         overlap_source = "fallback_hf_tail_12_spks"
 
-    # 2. Test-Fresh (500): 仅从【整个研究从未接触过的说话人】中抽取
-    never_seen_spks = [s for s in all_spks if s not in prior_used_spks and s not in set(overlap_spks)]
-    assert len(never_seen_spks) >= 12, (
-        f"Only {len(never_seen_spks)} never-seen speakers left after excluding {len(prior_used_spks)} prior speakers!"
-    )
-    # 优先取官方测试/验证区段高位说话人，若足够则取末尾 12 位全新说话人
-    rng_f = random.Random(SEED + 10)
-    fresh_candidates = list(never_seen_spks)
-    rng_f.shuffle(fresh_candidates)
-    # 挑够能覆盖 500 句的最少说话人（约 3~12 位，固定取 12 位确保音色多样性）
-    fresh_spks = sorted(fresh_candidates[:12])
-    fresh_wavs = sample_wavs_from_speakers(fresh_spks, spk_to_wavs, MAX_TEST_FRESH, seed=SEED + 2)
+    # 2. Test-Official-Fresh (500): 优先从官方 AISHELL-1 wav/test/ (20 位官方测试说话人) 中抽取，
+    #    严格保证：(a) 与历史 v1..v7 全部 utt_id 零句子重叠；(b) 与 v7 全部说话人及 v8 train/dev 零说话人重叠！
+    official_test_dir = DATA_ROOT / "wav" / "test"
+    official_test_wavs = []
+    if official_test_dir.exists():
+        for p in sorted(official_test_dir.rglob("*.wav")):
+            uid = p.stem
+            spk = utt_to_spk(uid)
+            if uid in utt_to_path and uid not in prior_used_utts and spk not in v7_used_spks and spk not in set(overlap_spks):
+                official_test_wavs.append(p)
+
+    if len(official_test_wavs) >= MAX_TEST_FRESH:
+        rng_f = random.Random(SEED + 10)
+        rng_f.shuffle(official_test_wavs)
+        fresh_wavs = official_test_wavs[:MAX_TEST_FRESH]
+        fresh_spks = sorted({utt_to_spk(p.stem) for p in fresh_wavs})
+        fresh_source = "official_aishell_test_unseen_utts"
+    else:
+        # 兜底：从非 v7 说话人中取未出现过的 utt
+        cand_wavs = [
+            p for s, plist in spk_to_wavs.items()
+            if s not in v7_used_spks and s not in set(overlap_spks)
+            for p in plist
+            if p.stem not in prior_used_utts
+        ]
+        assert len(cand_wavs) >= MAX_TEST_FRESH, f"Not enough fresh unseen wavs: {len(cand_wavs)}"
+        rng_f = random.Random(SEED + 10)
+        rng_f.shuffle(cand_wavs)
+        fresh_wavs = cand_wavs[:MAX_TEST_FRESH]
+        fresh_spks = sorted({utt_to_spk(p.stem) for p in fresh_wavs})
+        fresh_source = "non_v7_spks_unseen_utts"
 
     # 3. Dev (300): 与 Test 严格互斥（优先复用 v7 Dev 说话人）
     reserved_test_spks = set(overlap_spks) | set(fresh_spks)
@@ -299,7 +331,7 @@ def build_or_load_split(transcripts: Dict[str, str]) -> Dict:
     train_spks = sorted(s for s in all_spks if s not in excluded_from_train)
     train_wavs = sample_wavs_from_speakers(train_spks, spk_to_wavs, MAX_TRAIN, seed=SEED)
 
-    # 冻结前强断言：精确数量、唯一 utt_id、四集合说话人两两零交集、Fresh 与历史全集零交集
+    # 冻结前强断言：精确数量、唯一 utt_id、四集合说话人两两零交集、Fresh 零历史句子重叠 & 零 v7 说话人重叠
     train_ids = [p.stem for p in train_wavs]
     dev_ids = [p.stem for p in dev_wavs]
     fresh_ids = [p.stem for p in fresh_wavs]
@@ -316,12 +348,15 @@ def build_or_load_split(transcripts: Dict[str, str]) -> Dict:
     s_ov = {utt_to_spk(u) for u in overlap_ids}
     assert not (s_tr & s_dv) and not (s_tr & s_fr) and not (s_tr & s_ov)
     assert not (s_dv & s_fr) and not (s_dv & s_ov) and not (s_fr & s_ov)
-    assert not (s_fr & prior_used_spks), f"Fresh speakers leaked into prior_used_spks: {s_fr & prior_used_spks}"
+    assert not (set(fresh_ids) & prior_used_utts), "Fresh utt_ids leaked into prior v1..v7 experiments!"
+    assert not (s_fr & v7_used_spks), f"Fresh speakers leaked into v7 speakers: {s_fr & v7_used_spks}"
 
     split_data = {
         "source": "openslr33_full",
         "overlap_source": overlap_source,
-        "prior_excluded_spk_count": len(prior_used_spks),
+        "fresh_source": fresh_source,
+        "prior_excluded_utt_count": len(prior_used_utts),
+        "v7_excluded_spk_count": len(v7_used_spks),
         "train_spks": sorted(s_tr),
         "dev_spks": sorted(s_dv),
         "test_fresh_spks": sorted(s_fr),
@@ -338,9 +373,9 @@ def build_or_load_split(transcripts: Dict[str, str]) -> Dict:
     DRIVE_ROOT.mkdir(parents=True, exist_ok=True)
     SPLIT_JSON.write_text(json.dumps(split_data, indent=2, ensure_ascii=False), encoding="utf-8")
     print(
-        f"[Split] Froze verified {SPLIT_JSON} ({overlap_source}): "
+        f"[Split] Froze verified {SPLIT_JSON} (overlap={overlap_source}, fresh={fresh_source}): "
         f"train={len(train_ids)} ({len(s_tr)} spks), dev={len(dev_ids)} ({len(s_dv)} spks), "
-        f"test_fresh={len(fresh_ids)} ({len(s_fr)} never-seen spks), "
+        f"test_fresh={len(fresh_ids)} ({len(s_fr)} spks, 0 utt overlap w/ v1..v7, 0 spk overlap w/ v7), "
         f"test_overlap={len(overlap_ids)} ({len(s_ov)} spks)"
     )
     return split_data
