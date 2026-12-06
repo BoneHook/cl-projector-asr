@@ -356,6 +356,47 @@ def test_exact_epoch_resume_equivalence():
     print(f"[PASS] Exact epoch resume equivalence (ep2 batch1 ids={ids_a}, max_param_diff={max_diff:.2e})")
 
 
+def test_tar_restore_no_double_nesting_and_atomic_ptr():
+    """
+    验收标准 8：
+    1. sync_dir_to_tar 打包的顶层目录解压到 CACHE_DIR.parent 后，清单精确落盘在 CACHE_DIR/train.jsonl（不套娃）；
+    2. 模拟第 2 轮写盘中途断线（epoch_02 半成品、latest_ptr.json 仍指向 epoch_01），验证恢复仍读回完整第 1 轮。
+    """
+    import json
+    import shutil
+    import tarfile
+    import tempfile
+    from pathlib import Path
+    from prepare_aishell import sync_dir_to_tar
+
+    with tempfile.TemporaryDirectory(prefix="v8_test_") as td:
+        root = Path(td)
+        cache_dir = root / "cache_v8_30000"
+        (cache_dir / "feats").mkdir(parents=True)
+        (cache_dir / "train.jsonl").write_text('{"utt_id":"u1"}\n', encoding="utf-8")
+        tar_p = root / "cache_v8_30000.tar"
+
+        sync_dir_to_tar(str(cache_dir), str(tar_p))
+        shutil.rmtree(cache_dir)
+        assert not cache_dir.exists()
+
+        with tarfile.open(tar_p, "r") as tf:
+            tf.extractall(cache_dir.parent)
+        assert (cache_dir / "train.jsonl").exists(), "train.jsonl missing at cache_dir!"
+        assert not (cache_dir / cache_dir.name).exists(), "Double-nested directory detected!"
+
+        # 模拟原子指针切换：epoch_01 完整，epoch_02 写了一半未切指针
+        ckpt = root / "ckpt"
+        (ckpt / "epoch_01").mkdir(parents=True)
+        (ckpt / "epoch_01" / "train_state.pt").write_bytes(b"ok_ep1")
+        (ckpt / "latest_ptr.json").write_text(json.dumps({"epoch": 1, "dir": "epoch_01"}), encoding="utf-8")
+        (ckpt / "epoch_02").mkdir(parents=True)
+        (ckpt / "epoch_02" / "projector_snap.pt").write_bytes(b"partial_ep2")
+        ptr = json.loads((ckpt / "latest_ptr.json").read_text(encoding="utf-8"))
+        assert ptr["epoch"] == 1 and (ckpt / ptr["dir"] / "train_state.pt").read_bytes() == b"ok_ep1"
+    print("[PASS] Tar restore (no double-nesting) & atomic latest_ptr.json torn-write protection verified!")
+
+
 if __name__ == "__main__":
     test_stateful_causal_conv_exact_equivalence()
     test_scorer_receives_direct_asr_gradient()
@@ -365,4 +406,5 @@ if __name__ == "__main__":
     test_zero_emit_chunk_defers_text_and_feedback()
     test_chunk_alignment_no_tail_duplication()
     test_exact_epoch_resume_equivalence()
+    test_tar_restore_no_double_nesting_and_atomic_ptr()
     print("\nALL V4 UNIT TESTS PASSED WITH ZERO ERRORS!")

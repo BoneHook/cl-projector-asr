@@ -421,28 +421,36 @@ def main():
     start_epoch = 1
     mode_save_dir = os.path.join(args.save_dir, args.mode)
     os.makedirs(mode_save_dir, exist_ok=True)
-    state_pt_path = os.path.join(mode_save_dir, "train_state_latest.pt")
-    if os.path.exists(state_pt_path) and os.path.exists(os.path.join(mode_save_dir, "projector_latest.pt")):
-        st = torch.load(state_pt_path, map_location="cpu", weights_only=False)
-        last_ep = int(st.get("epoch", 0))
-        best_cer = float(st.get("best_cer", 999.0))
-        if last_ep >= 1:
-            load_checkpoint(model, mode_save_dir, tag="latest", device=device)
-            optimizer.load_state_dict(st["optimizer_state_dict"])
-            if st.get("scaler_state_dict") is not None:
-                scaler.load_state_dict(st["scaler_state_dict"])
-            if scheduler is not None and st.get("scheduler_state_dict") is not None:
-                scheduler.load_state_dict(st["scheduler_state_dict"])
-            if st.get("py_rng_state") is not None:
-                random.setstate(st["py_rng_state"])
-            if st.get("torch_rng_state") is not None:
-                torch.set_rng_state(st["torch_rng_state"])
-            if torch.cuda.is_available() and st.get("cuda_rng_state") is not None:
-                torch.cuda.set_rng_state_all(st["cuda_rng_state"])
-            if st.get("loader_gen_state") is not None:
-                g.set_state(st["loader_gen_state"])
-            start_epoch = last_ep + 1
-            print(f"[Resume] Exact state restored from epoch {last_ep} (best_cer={best_cer:.3f}, AdamW+Scaler+RNG+DataLoader), resuming epoch {start_epoch}/{args.epochs}")
+    latest_ptr_path = os.path.join(mode_save_dir, "latest_ptr.json")
+    if os.path.exists(latest_ptr_path):
+        ptr = json.loads(open(latest_ptr_path, encoding="utf-8").read())
+        ep_dir = os.path.join(mode_save_dir, ptr["dir"])
+        st_path = os.path.join(ep_dir, "train_state.pt")
+        if os.path.exists(st_path) and os.path.exists(os.path.join(ep_dir, "projector_snap.pt")):
+            st = torch.load(st_path, map_location="cpu", weights_only=False)
+            last_ep = int(st.get("epoch", 0))
+            best_cer = float(st.get("best_cer", 999.0))
+            if last_ep >= 1:
+                load_checkpoint(model, ep_dir, tag="snap", device=device)
+                optimizer.load_state_dict(st["optimizer_state_dict"])
+                if st.get("scaler_state_dict") is not None:
+                    scaler.load_state_dict(st["scaler_state_dict"])
+                if scheduler is not None and st.get("scheduler_state_dict") is not None:
+                    scheduler.load_state_dict(st["scheduler_state_dict"])
+                if st.get("py_rng_state") is not None:
+                    random.setstate(st["py_rng_state"])
+                if st.get("torch_rng_state") is not None:
+                    torch.set_rng_state(st["torch_rng_state"])
+                if torch.cuda.is_available() and st.get("cuda_rng_state") is not None:
+                    torch.cuda.set_rng_state_all(st["cuda_rng_state"])
+                if st.get("loader_gen_state") is not None:
+                    g.set_state(st["loader_gen_state"])
+                start_epoch = last_ep + 1
+                print(
+                    f"[Resume] Atomic snapshot restored from {ptr['dir']} "
+                    f"(epoch={last_ep}, best_cer={best_cer:.3f}, AdamW+Scaler+RNG+DataLoader), "
+                    f"resuming epoch {start_epoch}/{args.epochs}"
+                )
 
     for epoch in range(start_epoch, args.epochs + 1):
         model.train()
@@ -486,9 +494,11 @@ def main():
                 best_cer = dev_metrics["cer"]
                 save_checkpoint(model, mode_save_dir, tag="best")
 
-        # 先落盘模型权重，再原子写入包含 AdamW/Scaler/RNG/DataLoader 的完整状态快照
-        save_checkpoint(model, mode_save_dir, tag="latest")
-        tmp_state = state_pt_path + ".tmp"
+        # 每轮写入独立快照目录 epoch_XX/，全部落盘后再原子切换唯一 latest_ptr.json 指针（零串轮窗口！）
+        ep_dir_name = f"epoch_{epoch:02d}"
+        ep_dir = os.path.join(mode_save_dir, ep_dir_name)
+        os.makedirs(ep_dir, exist_ok=True)
+        save_checkpoint(model, ep_dir, tag="snap")
         torch.save(
             {
                 "epoch": epoch,
@@ -501,9 +511,18 @@ def main():
                 "cuda_rng_state": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
                 "loader_gen_state": g.get_state(),
             },
-            tmp_state,
+            os.path.join(ep_dir, "train_state.pt"),
         )
-        os.replace(tmp_state, state_pt_path)
+        tmp_ptr = latest_ptr_path + ".tmp"
+        with open(tmp_ptr, "w", encoding="utf-8") as pf:
+            json.dump({"epoch": epoch, "dir": ep_dir_name}, pf)
+        os.replace(tmp_ptr, latest_ptr_path)
+
+        # 指针切换成功后清理两轮前的旧快照，避免 Drive 空间膨胀
+        old_ep_dir = os.path.join(mode_save_dir, f"epoch_{epoch - 2:02d}")
+        if epoch > 2 and os.path.isdir(old_ep_dir):
+            import shutil
+            shutil.rmtree(old_ep_dir, ignore_errors=True)
 
     # 严格成对恢复同一最佳轮次的 projector_best + lora_best
     load_checkpoint(model, mode_save_dir, tag="best", device=device)

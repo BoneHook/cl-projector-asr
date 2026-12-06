@@ -1,17 +1,19 @@
 #!/usr/bin/env python3
 """
 v8 30,000 条规模严格单变量扩量实验套件（A_fixed / C_v3 / D1_v3）：
-1. 固定 v7 已核验 [0,10,5] 真流式前端 + fa-zh 精确对齐 + v3 零扣帧保序合并实现；
-2. 严格说话人互斥划分（并固化 split_v8_30000.json）：
-   - Train: 30,000 条（前 105 个说话人，与 Dev/Test 严格互斥）
-   - Dev:   300 条（[-32:-24] 共 8 个说话人）
-   - Test:  1,000 条 = 500 条全新未见过说话人 (Test-Fresh: [-24:-12]) + 500 条 v7 同源测试说话人 (Test-v7-Overlap: [-12:])
-3. Cosine 学习率退火做成开关（LR_SCHEDULE=constant 默认关闭），本轮严格控制单变量（仅扩数据量）；
-4. 零泄露预算锁定：仅用 A_fixed 在 Dev50 上的实测 avg_token_rate 锁定预算，冻结阈值后评测 1,000 句；
-5. 自动断点续传（每 2,000 条特征原子备份 Drive tar；训练按 epoch 断点续传）；
-6. 复用已验证的配对 Bootstrap 95% 置信区间（严格按 utt_id 核齐全部样本），主比较预先定为 D1_v3 - C_v3，
-   并单列 Test-1000 (All) / Test-Fresh (全新 500 句) / Test-v7-Overlap (500 句) 的完整 S/D/I、边界 CER 与实测 token 率！
+1. 数据源：OpenSLR 33 官方完整 AISHELL-1（400 位说话人、141,600 条音频），递归索引全部 WAV；
+2. 严格说话人互斥划分（固化 split_v8_30000.json 前强断言 30,000 / 300 / 500 / 500 唯一 utt_id）：
+   - 自动扫描 Drive 与本地所有历史 manifest / 预测文件（含 cache_v7_6000.tar 内 jsonl），提取全部已用说话人集合；
+   - Test-v7-Overlap (500): 优先直接复现 v7 实际评测的精确 500 条 utt_id；
+   - Test-Fresh      (500): 仅从【整个研究从未接触过的说话人】中抽取（强断言与历史已用说话人零交集）；
+   - Dev             (300): 与 Train / Test 严格说话人互斥；
+   - Train        (30,000): 与 Dev / Test 严格说话人互斥；
+3. 固定 v7 已核验 [0,10,5] 真流式前端 + fa-zh 精确对齐 + v3 零扣帧保序合并实现；
+4. Cosine 开关默认关闭（LR_SCHEDULE=constant）；零泄露预算仅由 A_fixed 的 Dev50 实测 token 率锁定；
+5. 特征备份解压至 CACHE_DIR.parent（匹配 sync_dir_to_tar 顶层目录），训练采用独立 epoch 目录 + 原子 latest_ptr.json 切换；
+6. 支持 `--smoke_test`：用 1 条真实 WAV 跑通「入口 -> 特征提取 -> fa-zh 对齐 -> .pt 可读 -> manifest 写入 -> fa_fallback=0 & 文本拼回原文」。
 """
+import argparse
 import json
 import os
 import random
@@ -19,9 +21,10 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import tempfile
 import time
 from pathlib import Path
-from typing import Dict, List, Tuple
+from typing import Dict, List, Set, Tuple
 
 import torch
 from tqdm import tqdm
@@ -48,6 +51,11 @@ SYNC_TAR = DRIVE_ROOT / "cache_v8_30000.tar"
 CKPT_DIR = DRIVE_ROOT / "checkpoints_v8_30000"
 SPLIT_JSON = DRIVE_ROOT / "split_v8_30000.json"
 
+OPENSLR_URL = os.environ.get(
+    "OPENSLR_AISHELL_URL", "https://www.openslr.org/resources/33/data_aishell.tgz"
+)
+TGZ_PATH = DATA_ROOT.parent / "data_aishell.tgz"
+
 MAX_TRAIN = int(os.environ.get("MAX_TRAIN", "30000"))
 MAX_DEV = int(os.environ.get("MAX_DEV", "300"))
 MAX_TEST_FRESH = int(os.environ.get("MAX_TEST_FRESH", "500"))
@@ -58,147 +66,391 @@ LLM_NAME = os.environ.get("LLM_NAME", "Qwen/Qwen2.5-1.5B")
 EPOCHS = int(os.environ.get("EPOCHS", "4"))
 BATCH_SIZE = int(os.environ.get("BATCH_SIZE", "4"))
 GRAD_ACCUM = int(os.environ.get("GRAD_ACCUM", "2"))
-LR_SCHEDULE = os.environ.get("LR_SCHEDULE", "constant")  # 默认关闭 cosine，可设 LR_SCHEDULE=cosine 开启
+LR_SCHEDULE = os.environ.get("LR_SCHEDULE", "constant")  # 默认关闭 cosine
 SYNC_EVERY = int(os.environ.get("SYNC_EVERY", "2000"))
 SEED = 42
 
 
-def download_hf_aishell_30k() -> Tuple[List[str], List[str], List[str], List[str]]:
-    """
-    从 HF 高速源按说话人严格互斥切分下载所需 tar 包：
-    - overlap_test_spks: 末尾 12 个说话人 [-12:]（与 v7 Test500 同源）
-    - dev_spks:          [-20:-12] 共 8 个说话人（与 v7 Dev300 同源）
-    - fresh_test_spks:   扣除 v7 train(60) / v7 dev(8) / v7 test(12) 后完全未接触过的 12 个说话人
-    - train_spks:        剩余说话人中取前 need_train_spks 个（与 Dev / Fresh-Test / Overlap-Test 严格互斥）
-    """
-    from huggingface_hub import HfApi, snapshot_download
+def utt_to_spk(utt_id: str) -> str:
+    """AISHELL-1 utt_id 形如 BAC009S0002W0122 -> S0002"""
+    return utt_id[6:11] if len(utt_id) >= 11 else utt_id
 
-    all_files = HfApi().list_repo_files("AISHELL/AISHELL-1", repo_type="dataset")
-    spk_files = sorted(f for f in all_files if f.startswith("data_aishell/wav/S") and f.endswith(".tar.gz"))
-    assert len(spk_files) >= 140, f"HF AISHELL-1 说话人包不足: {len(spk_files)}"
 
-    to_spk = lambda f: Path(f).name.replace(".tar.gz", "")
-    overlap_test_files = spk_files[-12:]        # v7 Test500 同源 12 个说话人
-    dev_files = spk_files[-20:-12]              # v7 Dev300 同源 8 个说话人
-
-    # 精确复现 v7_6000 所选的 60 个训练说话人，确保 Test-Fresh 与整个 v7 (train+dev+test) 零重叠！
-    v7_train_pool = sorted(to_spk(f) for f in spk_files[:-20])
-    rng_v7 = random.Random(42)
-    rng_v7.shuffle(v7_train_pool)
-    v7_train_spks = set(v7_train_pool[:60])
-
-    untouched_files = [f for f in spk_files[:-20] if to_spk(f) not in v7_train_spks]
-    fresh_test_files = untouched_files[-12:]    # 整个研究过程中从未见过的 12 个说话人
-    fresh_test_set = set(fresh_test_files)
-
-    train_pool = [f for f in spk_files[:-20] if f not in fresh_test_set]
-    need_train_spks = min(len(train_pool), max(105, int(MAX_TRAIN / 300) + 10))
-    train_files = train_pool[:need_train_spks]
-
-    # 严格断言零重叠
-    assert not ({to_spk(f) for f in fresh_test_files} & (v7_train_spks | {to_spk(f) for f in dev_files} | {to_spk(f) for f in overlap_test_files}))
-
-    selected_files = ["data_aishell/transcript/aishell_transcript_v0.8.txt"] + train_files + dev_files + fresh_test_files + overlap_test_files
+def ensure_openslr_aishell():
+    """下载并解压 OpenSLR 33 官方完整 AISHELL-1（支持断点续传，递归解压全部说话人包）"""
+    transcript_path = DATA_ROOT / "transcript" / "aishell_transcript_v0.8.txt"
     wav_dir = DATA_ROOT / "wav"
-    existing_spks = {p.name for p in wav_dir.iterdir() if p.is_dir()} if wav_dir.exists() else set()
-    needed_spks = {Path(f).name.replace(".tar.gz", "") for f in selected_files if f.endswith(".tar.gz")}
-    missing_spks = needed_spks - existing_spks
 
-    if missing_spks or not (DATA_ROOT / "transcript" / "aishell_transcript_v0.8.txt").exists():
-        dl_list = ["data_aishell/transcript/aishell_transcript_v0.8.txt"] + [
-            f for f in selected_files if f.endswith(".tar.gz") and Path(f).name.replace(".tar.gz", "") in missing_spks
-        ]
-        print(f"[Data] Downloading {len(dl_list)} files from HF AISHELL/AISHELL-1...")
-        snapshot_download(
-            repo_id="AISHELL/AISHELL-1",
-            repo_type="dataset",
-            local_dir=str(DATA_ROOT.parent),
-            allow_patterns=dl_list,
+    # 若已存在至少 100,000 条 WAV 且转录文件就绪，直接跳过下载与解压
+    if transcript_path.exists() and wav_dir.exists():
+        existing_wavs = list(wav_dir.rglob("*.wav"))
+        if len(existing_wavs) >= 100000:
+            print(f"[Data] OpenSLR AISHELL-1 ready ({len(existing_wavs)} wavs under {wav_dir}).")
+            return
+
+    DATA_ROOT.parent.mkdir(parents=True, exist_ok=True)
+    if not transcript_path.exists():
+        print(f"[Data] Downloading OpenSLR 33 full AISHELL-1 -> {TGZ_PATH} (resumable curl)...")
+        subprocess.run(
+            ["curl", "-L", "-C", "-", "--retry", "5", "--retry-delay", "3", "-sS", "-o", str(TGZ_PATH), OPENSLR_URL],
+            check=True,
         )
-        for gz in sorted(wav_dir.glob("*.tar.gz")):
-            spk = gz.name.replace(".tar.gz", "")
-            if not (wav_dir / spk).exists():
+        print(f"[Data] Extracting {TGZ_PATH} -> {DATA_ROOT.parent} ...")
+        with tarfile.open(TGZ_PATH, "r:gz") as tf:
+            tf.extractall(DATA_ROOT.parent)
+
+    # 解压内部 data_aishell/wav/*.tar.gz（递归兼容 wav/train/S0002 等目录结构）
+    inner_tars = sorted(wav_dir.glob("*.tar.gz")) if wav_dir.exists() else []
+    if inner_tars:
+        print(f"[Data] Extracting {len(inner_tars)} inner speaker archives under {wav_dir} ...")
+        for gz in tqdm(inner_tars, desc="Extract speakers"):
+            try:
                 with tarfile.open(gz, "r:gz") as tf:
                     tf.extractall(wav_dir)
-            gz.unlink(missing_ok=True)
-    else:
-        print(f"[Data] All {len(needed_spks)} speaker directories already extracted.")
+                gz.unlink(missing_ok=True)
+            except Exception as e:
+                print(f"[Warn] Failed extracting {gz}: {e}")
 
-    to_spks = lambda flist: [Path(f).name.replace(".tar.gz", "") for f in flist]
-    return to_spks(train_files), to_spks(dev_files), to_spks(fresh_test_files), to_spks(overlap_test_files)
+    assert transcript_path.exists(), f"Missing transcript file: {transcript_path}"
+    total_wavs = sum(1 for _ in wav_dir.rglob("*.wav"))
+    print(f"[Data] OpenSLR AISHELL-1 extraction complete: {total_wavs} wav files.")
+    assert total_wavs >= 100000, f"Expected full AISHELL-1 (>=100k wavs), got {total_wavs}"
 
 
-def collect_wavs_for_speakers(speakers: List[str], transcripts: Dict[str, str], max_n: int, seed: int) -> List[Path]:
+def index_all_wavs(transcripts: Dict[str, str]) -> Tuple[Dict[str, List[Path]], Dict[str, Path]]:
+    """递归索引 data_aishell/wav 下全部有效 WAV（兼容 wav/train/S0002、wav/dev/S0724、wav/test/S0764 等任意层级）"""
     wav_dir = DATA_ROOT / "wav"
-    wavs: List[Path] = []
-    for spk in speakers:
-        spk_dir = wav_dir / spk
-        if spk_dir.exists():
-            for p in sorted(spk_dir.rglob("*.wav")):
-                if p.stem in transcripts:
-                    wavs.append(p)
+    spk_to_wavs: Dict[str, List[Path]] = {}
+    utt_to_path: Dict[str, Path] = {}
+    for p in sorted(wav_dir.rglob("*.wav")):
+        uid = p.stem
+        if uid not in transcripts:
+            continue
+        if not normalize_zh_text(transcripts[uid]):
+            continue
+        spk = utt_to_spk(uid)
+        spk_to_wavs.setdefault(spk, []).append(p)
+        utt_to_path[uid] = p
+    print(f"[Index] Indexed {len(utt_to_path)} valid wavs across {len(spk_to_wavs)} speakers.")
+    return spk_to_wavs, utt_to_path
+
+
+def collect_prior_used_history() -> Tuple[Set[str], List[str], Set[str]]:
+    """
+    扫描 Drive 与本地所有历史实验的 manifest / 预测文件（包括 cache_*.tar 中的 .jsonl），
+    返回：
+      - prior_used_spks: 历史各轮 (v1..v7) 实际接触过的全部说话人集合
+      - v7_test_ids:     v7 实际评测的 500 条 utt_id（优先读 preds_fixed.jsonl）
+      - v7_dev_spks:     v7 实际验证集说话人集合
+    """
+    prior_used_spks: Set[str] = set()
+    v7_test_ids: List[str] = []
+    v7_dev_spks: Set[str] = set()
+
+    def scan_jsonl_lines(lines, target_set: Set[str], collect_ids: List[str] = None):
+        for line in lines:
+            if not line.strip():
+                continue
+            try:
+                rec = json.loads(line)
+                uid = rec.get("utt_id", "")
+                if uid:
+                    target_set.add(utt_to_spk(uid))
+                    if collect_ids is not None:
+                        collect_ids.append(uid)
+            except Exception:
+                continue
+
+    # 1. 优先读取 v7 精确 500 条测试 utt_id
+    v7_pred_p = DRIVE_ROOT / "checkpoints_v7_6000" / "fa_zh" / "preds_fixed.jsonl"
+    if v7_pred_p.exists():
+        scan_jsonl_lines(v7_pred_p.read_text(encoding="utf-8").splitlines(), prior_used_spks, v7_test_ids)
+
+    # 2. 扫描 Drive 和 /content/data 下所有历史 jsonl（排除本轮 v8 目录）
+    scan_roots = [DRIVE_ROOT, DATA_ROOT.parent]
+    for root in scan_roots:
+        if not root.exists():
+            continue
+        for jf in root.rglob("*.jsonl"):
+            s_path = str(jf)
+            if "v8_30000" in s_path:
+                continue
+            try:
+                lines = jf.read_text(encoding="utf-8").splitlines()
+                is_v7_dev = ("cache_v7_6000" in s_path) and (jf.name == "dev.jsonl")
+                scan_jsonl_lines(lines, prior_used_spks)
+                if is_v7_dev:
+                    scan_jsonl_lines(lines, v7_dev_spks)
+            except Exception:
+                continue
+
+    # 3. 扫描 Drive 上历史缓存 tar 包中的 .jsonl（不解压 .pt，秒级完成）
+    if DRIVE_ROOT.exists():
+        for tf_path in sorted(DRIVE_ROOT.glob("cache_*.tar")):
+            if "v8_30000" in tf_path.name:
+                continue
+            try:
+                with tarfile.open(tf_path, "r") as tf:
+                    for m in tf.getmembers():
+                        if m.isfile() and m.name.endswith(".jsonl"):
+                            fobj = tf.extractfile(m)
+                            if fobj is None:
+                                continue
+                            lines = fobj.read().decode("utf-8", errors="ignore").splitlines()
+                            scan_jsonl_lines(lines, prior_used_spks)
+                            if "v7_6000" in tf_path.name and m.name.endswith("/dev.jsonl"):
+                                scan_jsonl_lines(lines, v7_dev_spks)
+                            if not v7_test_ids and "v7_6000" in tf_path.name and m.name.endswith("fa_zh/test.jsonl"):
+                                scan_jsonl_lines(lines, prior_used_spks, v7_test_ids)
+            except Exception as e:
+                print(f"[Warn] Could not scan {tf_path}: {e}")
+
+    # 去重保序
+    v7_test_ids = list(dict.fromkeys(v7_test_ids))
+    print(
+        f"[History] Scanned prior experiments: prior_used_spks={len(prior_used_spks)}, "
+        f"v7_test_ids={len(v7_test_ids)}, v7_dev_spks={len(v7_dev_spks)}"
+    )
+    return prior_used_spks, v7_test_ids, v7_dev_spks
+
+
+def sample_wavs_from_speakers(
+    speakers: List[str], spk_to_wavs: Dict[str, List[Path]], exact_n: int, seed: int
+) -> List[Path]:
+    pool: List[Path] = []
+    for spk in sorted(speakers):
+        pool.extend(spk_to_wavs.get(spk, []))
     rng = random.Random(seed)
-    rng.shuffle(wavs)
-    return wavs[:max_n]
+    rng.shuffle(pool)
+    assert len(pool) >= exact_n, f"Speaker pool has only {len(pool)} wavs, need exact {exact_n}!"
+    return pool[:exact_n]
 
 
-def build_or_load_split(transcripts: Dict[str, str]) -> Dict[str, List[str]]:
-    """固化并加载严格说话人互斥的 train / dev / test_fresh / test_overlap 名单"""
+def build_or_load_split(transcripts: Dict[str, str]) -> Dict:
+    """固化并严格核验 30,000 / 300 / 500 / 500 唯一 utt_id 的说话人互斥名单"""
     if SPLIT_JSON.exists():
         data = json.loads(SPLIT_JSON.read_text(encoding="utf-8"))
+        assert len(set(data["train_ids"])) == MAX_TRAIN
+        assert len(set(data["dev_ids"])) == MAX_DEV
+        assert len(set(data["test_fresh_ids"])) == MAX_TEST_FRESH
+        assert len(set(data["test_overlap_ids"])) == MAX_TEST_OVERLAP
         print(
-            f"[Split] Loaded frozen split from {SPLIT_JSON}: "
-            f"train={len(data['train'])}, dev={len(data['dev'])}, "
-            f"test_fresh={len(data['test_fresh'])}, test_overlap={len(data['test_overlap'])}"
+            f"[Split] Loaded verified frozen split {SPLIT_JSON}: "
+            f"train={len(data['train_ids'])}, dev={len(data['dev_ids'])}, "
+            f"test_fresh={len(data['test_fresh_ids'])}, test_overlap={len(data['test_overlap_ids'])}"
         )
         return data
 
-    train_spks, dev_spks, fresh_spks, overlap_spks = download_hf_aishell_30k()
-    assert not (set(train_spks) & set(dev_spks))
-    assert not (set(train_spks) & set(fresh_spks))
-    assert not (set(train_spks) & set(overlap_spks))
-    assert not (set(dev_spks) & set(fresh_spks))
-    assert not (set(dev_spks) & set(overlap_spks))
-    assert not (set(fresh_spks) & set(overlap_spks))
+    ensure_openslr_aishell()
+    spk_to_wavs, utt_to_path = index_all_wavs(transcripts)
+    prior_used_spks, v7_test_ids, v7_dev_spks = collect_prior_used_history()
+    all_spks = sorted(spk_to_wavs.keys())
 
-    train_wavs = collect_wavs_for_speakers(train_spks, transcripts, MAX_TRAIN, seed=SEED)
-    dev_wavs = collect_wavs_for_speakers(dev_spks, transcripts, MAX_DEV, seed=SEED + 1)
-    fresh_wavs = collect_wavs_for_speakers(fresh_spks, transcripts, MAX_TEST_FRESH, seed=SEED + 2)
-    overlap_wavs = collect_wavs_for_speakers(overlap_spks, transcripts, MAX_TEST_OVERLAP, seed=SEED + 3)
+    # 1. Test-v7-Overlap (500): 优先直接复现 v7 实际的 500 条 utt_id
+    overlap_wavs: List[Path] = [utt_to_path[u] for u in v7_test_ids if u in utt_to_path]
+    if len(overlap_wavs) >= MAX_TEST_OVERLAP:
+        overlap_wavs = overlap_wavs[:MAX_TEST_OVERLAP]
+        overlap_spks = sorted({utt_to_spk(p.stem) for p in overlap_wavs})
+        overlap_source = "exact_v7_test_ids"
+    else:
+        # 兜底：若 Drive 上没有 v7 历史记录，取 S0090..S0101（HF 100 包末尾 12 人）
+        hf_tail = [s for s in all_spks if "S0090" <= s <= "S0101"]
+        overlap_spks = hf_tail[:12] if len(hf_tail) >= 12 else all_spks[-12:]
+        overlap_wavs = sample_wavs_from_speakers(overlap_spks, spk_to_wavs, MAX_TEST_OVERLAP, seed=SEED + 3)
+        overlap_source = "fallback_hf_tail_12_spks"
+
+    # 2. Test-Fresh (500): 仅从【整个研究从未接触过的说话人】中抽取
+    never_seen_spks = [s for s in all_spks if s not in prior_used_spks and s not in set(overlap_spks)]
+    assert len(never_seen_spks) >= 12, (
+        f"Only {len(never_seen_spks)} never-seen speakers left after excluding {len(prior_used_spks)} prior speakers!"
+    )
+    # 优先取官方测试/验证区段高位说话人，若足够则取末尾 12 位全新说话人
+    rng_f = random.Random(SEED + 10)
+    fresh_candidates = list(never_seen_spks)
+    rng_f.shuffle(fresh_candidates)
+    # 挑够能覆盖 500 句的最少说话人（约 3~12 位，固定取 12 位确保音色多样性）
+    fresh_spks = sorted(fresh_candidates[:12])
+    fresh_wavs = sample_wavs_from_speakers(fresh_spks, spk_to_wavs, MAX_TEST_FRESH, seed=SEED + 2)
+
+    # 3. Dev (300): 与 Test 严格互斥（优先复用 v7 Dev 说话人）
+    reserved_test_spks = set(overlap_spks) | set(fresh_spks)
+    valid_v7_dev = sorted(s for s in v7_dev_spks if s in spk_to_wavs and s not in reserved_test_spks)
+    if len(valid_v7_dev) >= 4 and sum(len(spk_to_wavs[s]) for s in valid_v7_dev) >= MAX_DEV:
+        dev_spks = valid_v7_dev
+    else:
+        rem_for_dev = [s for s in all_spks if s not in reserved_test_spks]
+        dev_spks = sorted(rem_for_dev[-8:])
+    dev_wavs = sample_wavs_from_speakers(dev_spks, spk_to_wavs, MAX_DEV, seed=SEED + 1)
+
+    # 4. Train (30,000): 与 Dev / Fresh / Overlap 严格说话人互斥
+    excluded_from_train = reserved_test_spks | set(dev_spks)
+    train_spks = sorted(s for s in all_spks if s not in excluded_from_train)
+    train_wavs = sample_wavs_from_speakers(train_spks, spk_to_wavs, MAX_TRAIN, seed=SEED)
+
+    # 冻结前强断言：精确数量、唯一 utt_id、四集合说话人两两零交集、Fresh 与历史全集零交集
+    train_ids = [p.stem for p in train_wavs]
+    dev_ids = [p.stem for p in dev_wavs]
+    fresh_ids = [p.stem for p in fresh_wavs]
+    overlap_ids = [p.stem for p in overlap_wavs]
+
+    assert len(set(train_ids)) == MAX_TRAIN, f"train unique={len(set(train_ids))} != {MAX_TRAIN}"
+    assert len(set(dev_ids)) == MAX_DEV, f"dev unique={len(set(dev_ids))} != {MAX_DEV}"
+    assert len(set(fresh_ids)) == MAX_TEST_FRESH, f"fresh unique={len(set(fresh_ids))} != {MAX_TEST_FRESH}"
+    assert len(set(overlap_ids)) == MAX_TEST_OVERLAP, f"overlap unique={len(set(overlap_ids))} != {MAX_TEST_OVERLAP}"
+
+    s_tr = {utt_to_spk(u) for u in train_ids}
+    s_dv = {utt_to_spk(u) for u in dev_ids}
+    s_fr = {utt_to_spk(u) for u in fresh_ids}
+    s_ov = {utt_to_spk(u) for u in overlap_ids}
+    assert not (s_tr & s_dv) and not (s_tr & s_fr) and not (s_tr & s_ov)
+    assert not (s_dv & s_fr) and not (s_dv & s_ov) and not (s_fr & s_ov)
+    assert not (s_fr & prior_used_spks), f"Fresh speakers leaked into prior_used_spks: {s_fr & prior_used_spks}"
 
     split_data = {
-        "train_spks": train_spks,
-        "dev_spks": dev_spks,
-        "test_fresh_spks": fresh_spks,
-        "test_overlap_spks": overlap_spks,
+        "source": "openslr33_full",
+        "overlap_source": overlap_source,
+        "prior_excluded_spk_count": len(prior_used_spks),
+        "train_spks": sorted(s_tr),
+        "dev_spks": sorted(s_dv),
+        "test_fresh_spks": sorted(s_fr),
+        "test_overlap_spks": sorted(s_ov),
         "train": [str(p) for p in train_wavs],
         "dev": [str(p) for p in dev_wavs],
         "test_fresh": [str(p) for p in fresh_wavs],
         "test_overlap": [str(p) for p in overlap_wavs],
-        "test_fresh_ids": [p.stem for p in fresh_wavs],
-        "test_overlap_ids": [p.stem for p in overlap_wavs],
+        "train_ids": train_ids,
+        "dev_ids": dev_ids,
+        "test_fresh_ids": fresh_ids,
+        "test_overlap_ids": overlap_ids,
     }
     DRIVE_ROOT.mkdir(parents=True, exist_ok=True)
     SPLIT_JSON.write_text(json.dumps(split_data, indent=2, ensure_ascii=False), encoding="utf-8")
     print(
-        f"[Split] Created and froze {SPLIT_JSON}: "
-        f"train={len(train_wavs)}, dev={len(dev_wavs)}, "
-        f"test_fresh={len(fresh_wavs)}, test_overlap={len(overlap_wavs)}"
+        f"[Split] Froze verified {SPLIT_JSON} ({overlap_source}): "
+        f"train={len(train_ids)} ({len(s_tr)} spks), dev={len(dev_ids)} ({len(s_dv)} spks), "
+        f"test_fresh={len(fresh_ids)} ({len(s_fr)} never-seen spks), "
+        f"test_overlap={len(overlap_ids)} ({len(s_ov)} spks)"
     )
     return split_data
 
 
-def restore_cache_from_drive():
-    if not (CACHE_DIR / "train.jsonl").exists() and SYNC_TAR.exists():
-        print(f"[Resume] Restoring {CACHE_DIR} from {SYNC_TAR}...")
-        CACHE_DIR.mkdir(parents=True, exist_ok=True)
-        with tarfile.open(SYNC_TAR, "r") as tf:
-            tf.extractall(CACHE_DIR)
-        print("[Resume] Cache restored successfully!")
+def restore_cache_from_drive(cache_dir: Path = CACHE_DIR, sync_tar: Path = SYNC_TAR):
+    """
+    从 Drive tar 备份恢复特征缓存：
+    sync_dir_to_tar 打包时已包含顶层目录名 cache_v8_30000/，
+    因此必须解压到 cache_dir.parent（避免多套一层 cache_v8_30000/cache_v8_30000/）！
+    """
+    if not (cache_dir / "train.jsonl").exists() and sync_tar.exists():
+        print(f"[Resume] Restoring {cache_dir} from {sync_tar} -> parent {cache_dir.parent} ...")
+        cache_dir.parent.mkdir(parents=True, exist_ok=True)
+        with tarfile.open(sync_tar, "r") as tf:
+            tf.extractall(cache_dir.parent)
+        assert cache_dir.exists() and (
+            (cache_dir / "train.jsonl").exists() or (cache_dir / "feats").exists()
+        ), f"Restore landed in wrong path! Expected files under {cache_dir}"
+        print(f"[Resume] Cache restored cleanly to {cache_dir}!")
 
 
-def prepare_fa_cache(split_data: Dict[str, List[str]], transcripts: Dict[str, str]):
-    """提取已核验 [0,10,5] 真流式特征 + fa-zh 精确对齐标签（支持每 2,000 条原子备份与断点续传）"""
+def extract_one_wav(
+    wav_path: Path,
+    utt_id: str,
+    raw_text: str,
+    extractor: StreamingEncoderExtractor,
+    fa_model,
+    feats_dir: Path,
+) -> Tuple[Dict, bool]:
+    """单条 WAV 完整处理：特征提取 -> fa-zh 对齐 -> .pt 保存 -> 返回 (manifest_rec, is_fa_fallback)"""
+    text = normalize_zh_text(raw_text)
+    assert text, f"Empty normalized text for {utt_id}"
+
+    chunk_feats, chunk_energies, chunk_end_ms = extractor.extract_chunks(str(wav_path), chunk_ms=600)
+    assert len(chunk_feats) > 0, f"Zero chunks extracted for {utt_id}"
+
+    spaced = " ".join(list(text))
+    try:
+        fa_res = fa_model.generate(input=(str(wav_path), spaced), data_type=("sound", "text"), disable_pbar=True)
+    except Exception:
+        try:
+            fa_res = fa_model.generate(input=(str(wav_path), spaced), data_type=("sound", "text"))
+        except Exception:
+            fa_res = []
+
+    aligned = parse_fa_timestamps(fa_res)
+    if len(aligned) == len(text):
+        fa_end_ms = [ed for _, _, ed in aligned]
+        fa_chunks = align_text_to_chunks_by_fa_timestamps(text, fa_end_ms, chunk_end_ms)
+        is_fallback = False
+    else:
+        fa_chunks = align_text_to_chunks_by_energy(text, chunk_energies)
+        is_fallback = True
+
+    assert "".join(fa_chunks) == text, f"Chunk text concat mismatch on {utt_id}: {fa_chunks} != {text}"
+
+    pt_path = feats_dir / f"{utt_id}.pt"
+    torch.save(chunk_feats, str(pt_path))
+    rec = {
+        "utt_id": utt_id,
+        "feat_path": str(pt_path),
+        "d_enc": int(chunk_feats[0].size(-1)),
+        "num_chunks": len(chunk_feats),
+        "chunk_audio_end_ms": [round(x, 1) for x in chunk_end_ms],
+        "text": text,
+        "chunk_texts": fa_chunks,
+    }
+    return rec, is_fallback
+
+
+def run_single_wav_smoke_test(transcripts: Dict[str, str]):
+    """
+    真实 1 条 WAV 端到端冒烟验证：
+    v8 入口 -> 特征提取 -> fa-zh 对齐 -> .pt 可读 -> manifest 写入 -> 断言 fa_fallback=0 & 分块文字拼回原文！
+    """
+    ensure_openslr_aishell()
+    _, utt_to_path = index_all_wavs(transcripts)
+    sample_uid = sorted(utt_to_path.keys())[0]
+    sample_wav = utt_to_path[sample_uid]
+    print(f"[Smoke] Testing real WAV end-to-end: utt_id={sample_uid}, path={sample_wav}")
+
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    extractor = StreamingEncoderExtractor(backend="funasr", device=device)
+    from funasr import AutoModel
+    fa_model = AutoModel(model="fa-zh", hub="hf", device=device, disable_update=True)
+
+    with tempfile.TemporaryDirectory(prefix="v8_smoke_") as tmpdir:
+        tmp_root = Path(tmpdir) / "cache_smoke"
+        feats_dir = tmp_root / "feats"
+        feats_dir.mkdir(parents=True, exist_ok=True)
+        mf = tmp_root / "smoke.jsonl"
+
+        rec, is_fallback = extract_one_wav(
+            sample_wav, sample_uid, transcripts[sample_uid], extractor, fa_model, feats_dir
+        )
+        assert not is_fallback, f"[SMOKE FAIL] fa_fallback=1 on real WAV {sample_uid}! Check fa-zh aligner!"
+        mf.write_text(json.dumps(rec, ensure_ascii=False) + "\n", encoding="utf-8")
+
+        # 回读验证 manifest 与 .pt
+        loaded_rec = json.loads(mf.read_text(encoding="utf-8").strip())
+        loaded_chunks = torch.load(loaded_rec["feat_path"], map_location="cpu", weights_only=False)
+        assert isinstance(loaded_chunks, list) and len(loaded_chunks) == loaded_rec["num_chunks"]
+        assert int(loaded_chunks[0].size(-1)) == loaded_rec["d_enc"] == 512
+        assert "".join(loaded_rec["chunk_texts"]) == loaded_rec["text"]
+
+        # 顺带验证 sync_dir_to_tar -> extractall(parent) 恢复不套娃
+        tar_p = Path(tmpdir) / "smoke.tar"
+        sync_dir_to_tar(str(tmp_root), str(tar_p))
+        shutil.rmtree(tmp_root)
+        restore_cache_from_drive(cache_dir=tmp_root, sync_tar=tar_p)
+        assert (tmp_root / "smoke.jsonl").exists(), "Tar restore failed to place smoke.jsonl at tmp_root!"
+
+        print(
+            f"[SMOKE PASS] utt_id={sample_uid} | chunks={loaded_rec['num_chunks']} | "
+            f"d_enc={loaded_rec['d_enc']} | fa_fallback=0 | "
+            f"text='{loaded_rec['text']}' | chunk_texts={loaded_rec['chunk_texts']}"
+        )
+
+
+def prepare_fa_cache(split_data: Dict, transcripts: Dict[str, str]):
+    """提取已核验 [0,10,5] 真流式特征 + fa-zh 精确对齐标签（每 2,000 条原子备份 Drive tar，断点续传）"""
     restore_cache_from_drive()
 
     feats_dir = CACHE_DIR / "feats"
@@ -208,7 +460,10 @@ def prepare_fa_cache(split_data: Dict[str, List[str]], transcripts: Dict[str, st
     expected = {
         "train": (len(split_data["train"]), int(len(split_data["train"]) * 0.995)),
         "dev": (len(split_data["dev"]), len(split_data["dev"])),
-        "test": (len(split_data["test_fresh"]) + len(split_data["test_overlap"]), len(split_data["test_fresh"]) + len(split_data["test_overlap"])),
+        "test": (
+            len(split_data["test_fresh"]) + len(split_data["test_overlap"]),
+            len(split_data["test_fresh"]) + len(split_data["test_overlap"]),
+        ),
     }
     all_ready = True
     for sp, (_, min_n) in expected.items():
@@ -217,11 +472,10 @@ def prepare_fa_cache(split_data: Dict[str, List[str]], transcripts: Dict[str, st
             all_ready = False
             break
     if all_ready:
-        print(f"[Cache] All v8 30k manifests already ready in {CACHE_DIR}, skipping extraction!")
+        print(f"[Cache] All v8 30k manifests ready in {CACHE_DIR}, skipping extraction!")
         return
 
-    # 确保所有需要的音频文件已在本地
-    download_hf_aishell_30k()
+    ensure_openslr_aishell()
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
     extractor = StreamingEncoderExtractor(backend="funasr", device=device)
@@ -254,46 +508,16 @@ def prepare_fa_cache(split_data: Dict[str, List[str]], transcripts: Dict[str, st
                 if utt_id in existing_ids:
                     continue
                 raw_text = transcripts.get(utt_id, "")
-                text = normalize_zh_text(raw_text)
-                if not text:
+                if not normalize_zh_text(raw_text):
                     continue
-
-                pt_path = feats_dir / f"{utt_id}.pt"
                 try:
-                    chunk_feats, chunk_energies, chunk_end_ms = extractor.extract_chunks(str(wav_path), chunk_ms=600)
+                    rec, is_fb = extract_one_wav(wav_path, utt_id, raw_text, extractor, fa_model, feats_dir)
                 except Exception as e:
                     print(f"[Warn] Skip {utt_id}: {e}")
                     continue
 
-                if len(chunk_feats) == 0:
-                    continue
-
-                spaced = " ".join(list(text))
-                try:
-                    fa_res = fa_model.generate(input=(str(wav_path), spaced), data_type=("sound", "text"), disable_pbar=True)
-                except Exception:
-                    try:
-                        fa_res = fa_model.generate(input=(str(wav_path), spaced), data_type=("sound", "text"))
-                    except Exception:
-                        fa_res = []
-                aligned = parse_fa_timestamps(fa_res)
-                if len(aligned) == len(text):
-                    fa_end_ms = [ed for _, _, ed in aligned]
-                    fa_chunks = align_text_to_chunks_by_fa_timestamps(text, fa_end_ms, chunk_end_ms)
-                else:
-                    fa_chunks = align_text_to_chunks_by_energy(text, chunk_energies)
+                if is_fb:
                     fa_fallback += 1
-
-                torch.save(chunk_feats, str(pt_path))
-                rec = {
-                    "utt_id": utt_id,
-                    "feat_path": str(pt_path),
-                    "d_enc": int(chunk_feats[0].size(-1)),
-                    "num_chunks": len(chunk_feats),
-                    "chunk_audio_end_ms": [round(x, 1) for x in chunk_end_ms],
-                    "text": text,
-                    "chunk_texts": fa_chunks,
-                }
                 fout.write(json.dumps(rec, ensure_ascii=False) + "\n")
                 existing_ids.add(utt_id)
                 new_cnt += 1
@@ -305,6 +529,10 @@ def prepare_fa_cache(split_data: Dict[str, List[str]], transcripts: Dict[str, st
         if new_cnt > 0:
             sync_dir_to_tar(str(CACHE_DIR), str(SYNC_TAR))
         print(f"[Done] {sp_name}: total={len(existing_ids)} (+{new_cnt} new, fa_fallback={fa_fallback})")
+        # 若 fa_fallback 超过 1%，立即报警阻断
+        assert fa_fallback <= max(5, int(len(existing_ids) * 0.01)), (
+            f"Too many fa-zh fallbacks in {sp_name}: {fa_fallback}/{len(existing_ids)}!"
+        )
 
     del extractor, fa_model
     if torch.cuda.is_available():
@@ -346,7 +574,10 @@ def run_train(mode: str, target_rate: float) -> Tuple[Dict, float]:
     t0 = time.time()
     subprocess.run(cmd, check=True)
     elapsed = time.time() - t0
-    time_file.write_text(json.dumps({"mode": mode, "elapsed_sec": round(elapsed, 1), "elapsed_hr": round(elapsed / 3600.0, 2)}, indent=2), encoding="utf-8")
+    time_file.write_text(
+        json.dumps({"mode": mode, "elapsed_sec": round(elapsed, 1), "elapsed_hr": round(elapsed / 3600.0, 2)}, indent=2),
+        encoding="utf-8",
+    )
     return json.loads(res_file.read_text(encoding="utf-8")), elapsed
 
 
@@ -443,11 +674,22 @@ def eval_slice_summary(slice_name: str, utt_ids: List[str], preds_by_mode: Dict[
 
 
 def main():
-    print(f"[Config] v8 Scale: train={MAX_TRAIN}, dev={MAX_DEV}, test={MAX_TEST} (fresh={MAX_TEST_FRESH} + overlap={MAX_TEST_OVERLAP}), epochs={EPOCHS}, lr_schedule={LR_SCHEDULE}")
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--smoke_test", action="store_true", help="Run 1-WAV end-to-end smoke test (extract + fa-zh + .pt + manifest + tar restore)")
+    args = parser.parse_args()
+
+    print(
+        f"[Config] v8 Scale (OpenSLR33): train={MAX_TRAIN}, dev={MAX_DEV}, "
+        f"test={MAX_TEST} (fresh={MAX_TEST_FRESH} + overlap={MAX_TEST_OVERLAP}), "
+        f"epochs={EPOCHS}, lr_schedule={LR_SCHEDULE}"
+    )
+    ensure_openslr_aishell()
     transcript_path = DATA_ROOT / "transcript" / "aishell_transcript_v0.8.txt"
-    if not transcript_path.exists():
-        download_hf_aishell_30k()
     transcripts = load_aishell_transcripts(str(transcript_path))
+
+    if args.smoke_test:
+        run_single_wav_smoke_test(transcripts)
+        return
 
     split_data = build_or_load_split(transcripts)
     prepare_fa_cache(split_data, transcripts)
