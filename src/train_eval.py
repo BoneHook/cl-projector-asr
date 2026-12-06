@@ -332,6 +332,7 @@ def main():
     parser.add_argument("--grad_accum", type=int, default=2)
     parser.add_argument("--lr_proj", type=float, default=1e-3)
     parser.add_argument("--lr_lora", type=float, default=2e-4)
+    parser.add_argument("--lr_schedule", type=str, default="constant", choices=["constant", "cosine"])
     parser.add_argument("--use_4bit", action="store_true")
     parser.add_argument("--max_eval_samples", type=int, default=100)
     parser.add_argument("--eval_only_dir", type=str, default="", help="Only evaluate an existing checkpoint dir (projector_best + lora_best)")
@@ -405,11 +406,35 @@ def main():
         collate_fn=collate_fn,
     )
 
+    steps_per_epoch = (len(train_loader) + args.grad_accum - 1) // args.grad_accum
+    total_opt_steps = max(1, steps_per_epoch * args.epochs)
+    scheduler = None
+    if args.lr_schedule == "cosine":
+        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+            optimizer, T_max=total_opt_steps, eta_min=1e-5
+        )
+        print(f"[LR] Using CosineAnnealingLR (T_max={total_opt_steps}, eta_min=1e-5)")
+    else:
+        print(f"[LR] Using constant LR (lr_proj={args.lr_proj}, lr_lora={args.lr_lora})")
+
     best_cer = 999.0
+    start_epoch = 1
     mode_save_dir = os.path.join(args.save_dir, args.mode)
     os.makedirs(mode_save_dir, exist_ok=True)
+    state_path = os.path.join(mode_save_dir, "train_state.json")
+    if os.path.exists(state_path) and os.path.exists(os.path.join(mode_save_dir, "projector_latest.pt")):
+        st_json = json.loads(open(state_path, encoding="utf-8").read())
+        last_ep = int(st_json.get("last_epoch", 0))
+        best_cer = float(st_json.get("best_cer", 999.0))
+        if last_ep >= 1:
+            load_checkpoint(model, mode_save_dir, tag="latest", device=device)
+            start_epoch = last_ep + 1
+            if scheduler is not None:
+                for _ in range(last_ep * steps_per_epoch):
+                    scheduler.step()
+            print(f"[Resume] Restored epoch {last_ep} (best_cer={best_cer:.3f}), resuming from epoch {start_epoch}/{args.epochs}")
 
-    for epoch in range(1, args.epochs + 1):
+    for epoch in range(start_epoch, args.epochs + 1):
         model.train()
         optimizer.zero_grad()
         running_loss = 0.0
@@ -432,6 +457,8 @@ def main():
                 scaler.step(optimizer)
                 scaler.update()
                 optimizer.zero_grad()
+                if scheduler is not None:
+                    scheduler.step()
 
             running_loss += float(out["loss"].item())
             pbar.set_postfix(
@@ -450,6 +477,8 @@ def main():
                 save_checkpoint(model, mode_save_dir, tag="best")
 
         save_checkpoint(model, mode_save_dir, tag="latest")
+        with open(state_path, "w", encoding="utf-8") as sf:
+            json.dump({"last_epoch": epoch, "best_cer": best_cer}, sf)
 
     # 严格成对恢复同一最佳轮次的 projector_best + lora_best
     load_checkpoint(model, mode_save_dir, tag="best", device=device)

@@ -16,7 +16,7 @@ import tarfile
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from src.metrics import levenshtein_align
+from src.metrics import levenshtein_align, normalize_zh_text
 
 CACHE_ROOT = Path(os.environ.get("CACHE_ROOT", "/content/data/cache_v7_6000"))
 DRIVE_ROOT = Path(os.environ.get("DRIVE_ROOT", "/content/drive/MyDrive/cl_projector_asr"))
@@ -89,14 +89,19 @@ def paired_bootstrap(pred_a: Path, pred_b: Path, label: str, n_boot: int = 5000)
     if not common:
         return
 
+    assert len(common) == len(rows_a) == len(rows_b), f"utt_id mismatch: {len(common)} vs {len(rows_a)} / {len(rows_b)}"
+
     per_a, per_b = [], []
     for u in common:
         ra, rb = rows_a[u], rows_b[u]
-        sa, da, ia, _ = levenshtein_align(ra["ref"], ra["hyp"])
-        sb, db, ib, _ = levenshtein_align(rb["ref"], rb["hyp"])
-        n_ref = len(ra["ref"])
-        per_a.append((sa + da + ia, n_ref))
-        per_b.append((sb + db + ib, n_ref))
+        ref_n = normalize_zh_text(ra["ref"])
+        if not ref_n:
+            continue
+        ea, _ = levenshtein_align(ref_n, normalize_zh_text(ra["hyp"]))
+        eb, _ = levenshtein_align(ref_n, normalize_zh_text(rb["hyp"]))
+        n_ref = len(ref_n)
+        per_a.append((ea, n_ref))
+        per_b.append((eb, n_ref))
 
     obs_a = sum(e for e, _ in per_a) / max(1, sum(n for _, n in per_a)) * 100.0
     obs_b = sum(e for e, _ in per_b) / max(1, sum(n for _, n in per_b)) * 100.0
@@ -152,7 +157,7 @@ def main():
         if r is None:
             continue
         t = r["test"]
-        d = r["dev"]
+        d = r.get("dev50") or r.get("dev") or {"cer": 0.0}
         sdi = f"{t['sub_rate']:.1f}/{t['del_rate']:.1f}/{t['ins_rate']:.1f}"
         wait = f"{t['wait_ms_mean']:.0f}/{t['wait_ms_p95']:.0f}ms"
         print(
