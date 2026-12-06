@@ -64,20 +64,39 @@ SEED = 42
 
 
 def download_hf_aishell_30k() -> Tuple[List[str], List[str], List[str], List[str]]:
-    """从 HF 高速源按说话人互斥切分下载所需 tar 包，返回 (train_spks, dev_spks, fresh_test_spks, overlap_test_spks)"""
+    """
+    从 HF 高速源按说话人严格互斥切分下载所需 tar 包：
+    - overlap_test_spks: 末尾 12 个说话人 [-12:]（与 v7 Test500 同源）
+    - dev_spks:          [-20:-12] 共 8 个说话人（与 v7 Dev300 同源）
+    - fresh_test_spks:   扣除 v7 train(60) / v7 dev(8) / v7 test(12) 后完全未接触过的 12 个说话人
+    - train_spks:        剩余说话人中取前 need_train_spks 个（与 Dev / Fresh-Test / Overlap-Test 严格互斥）
+    """
     from huggingface_hub import HfApi, snapshot_download
 
     all_files = HfApi().list_repo_files("AISHELL/AISHELL-1", repo_type="dataset")
     spk_files = sorted(f for f in all_files if f.startswith("data_aishell/wav/S") and f.endswith(".tar.gz"))
     assert len(spk_files) >= 140, f"HF AISHELL-1 说话人包不足: {len(spk_files)}"
 
-    overlap_test_files = spk_files[-12:]        # 与 v7 Test500 同源的末尾 12 个说话人
-    fresh_test_files = spk_files[-24:-12]       # 全新未见过的 12 个测试说话人
-    dev_files = spk_files[-32:-24]              # 严格互斥的 8 个验证说话人
-    train_pool = spk_files[:-32]
-    # 约 350 句/说话人，取前 105 个说话人 (~36,700 句) 稳妥覆盖 30,000 句训练样本
+    to_spk = lambda f: Path(f).name.replace(".tar.gz", "")
+    overlap_test_files = spk_files[-12:]        # v7 Test500 同源 12 个说话人
+    dev_files = spk_files[-20:-12]              # v7 Dev300 同源 8 个说话人
+
+    # 精确复现 v7_6000 所选的 60 个训练说话人，确保 Test-Fresh 与整个 v7 (train+dev+test) 零重叠！
+    v7_train_pool = sorted(to_spk(f) for f in spk_files[:-20])
+    rng_v7 = random.Random(42)
+    rng_v7.shuffle(v7_train_pool)
+    v7_train_spks = set(v7_train_pool[:60])
+
+    untouched_files = [f for f in spk_files[:-20] if to_spk(f) not in v7_train_spks]
+    fresh_test_files = untouched_files[-12:]    # 整个研究过程中从未见过的 12 个说话人
+    fresh_test_set = set(fresh_test_files)
+
+    train_pool = [f for f in spk_files[:-20] if f not in fresh_test_set]
     need_train_spks = min(len(train_pool), max(105, int(MAX_TRAIN / 300) + 10))
     train_files = train_pool[:need_train_spks]
+
+    # 严格断言零重叠
+    assert not ({to_spk(f) for f in fresh_test_files} & (v7_train_spks | {to_spk(f) for f in dev_files} | {to_spk(f) for f in overlap_test_files}))
 
     selected_files = ["data_aishell/transcript/aishell_transcript_v0.8.txt"] + train_files + dev_files + fresh_test_files + overlap_test_files
     wav_dir = DATA_ROOT / "wav"
@@ -185,16 +204,16 @@ def prepare_fa_cache(split_data: Dict[str, List[str]], transcripts: Dict[str, st
     feats_dir = CACHE_DIR / "feats"
     feats_dir.mkdir(parents=True, exist_ok=True)
 
-    # 若三份清单均已完成，直接跳过模型加载与特征提取
+    # 严格验收缓存完整度：dev/test 必须 100% 匹配冻结名单，train 允许 <= 0.5% 坏音跳过
     expected = {
-        "train": len(split_data["train"]),
-        "dev": len(split_data["dev"]),
-        "test": len(split_data["test_fresh"]) + len(split_data["test_overlap"]),
+        "train": (len(split_data["train"]), int(len(split_data["train"]) * 0.995)),
+        "dev": (len(split_data["dev"]), len(split_data["dev"])),
+        "test": (len(split_data["test_fresh"]) + len(split_data["test_overlap"]), len(split_data["test_fresh"]) + len(split_data["test_overlap"])),
     }
     all_ready = True
-    for sp, exp_n in expected.items():
+    for sp, (_, min_n) in expected.items():
         mf = CACHE_DIR / f"{sp}.jsonl"
-        if not mf.exists() or sum(1 for l in mf.read_text(encoding="utf-8").splitlines() if l.strip()) < int(exp_n * 0.99):
+        if not mf.exists() or sum(1 for l in mf.read_text(encoding="utf-8").splitlines() if l.strip()) < min_n:
             all_ready = False
             break
     if all_ready:
@@ -459,26 +478,32 @@ def main():
         rates = f"{d['avg_token_rate']:.4f}/{t['avg_token_rate']:.4f}"
         print(f"{name:<28} | {d['cer']:<6.2f} | {t['cer']:<8.2f} | {sdi:<17} | {rates:<15} | {t['decode_rtf']:<5.3f} | {sec/3600.0:<6.2f}")
 
-    # 分层统计（All 1000 / Fresh 500 / v7-Overlap 500），严格按 utt_id 对齐
+    # 分层统计（All 1000 / Fresh 500 / v7-Overlap 500），严格与冻结名单核齐全部 utt_id
     preds_by_mode = {
         "fixed": load_preds_map(CKPT_DIR / "preds_fixed.jsonl"),
         "open_merge": load_preds_map(CKPT_DIR / "preds_open_merge.jsonl"),
         "closed_loop_scorer_only": load_preds_map(CKPT_DIR / "preds_closed_loop_scorer_only.jsonl"),
     }
-    common_all = sorted(
-        set(preds_by_mode["fixed"]) & set(preds_by_mode["open_merge"]) & set(preds_by_mode["closed_loop_scorer_only"])
-    )
-    assert len(common_all) == len(preds_by_mode["fixed"]) == len(preds_by_mode["open_merge"]) == len(preds_by_mode["closed_loop_scorer_only"]), \
-        "Prediction utt_id count mismatch across A / C / D1!"
-
     fresh_set = set(split_data["test_fresh_ids"])
     overlap_set = set(split_data["test_overlap_ids"])
-    fresh_ids = [u for u in common_all if u in fresh_set]
-    overlap_ids = [u for u in common_all if u in overlap_set]
+    frozen_all_set = fresh_set | overlap_set
+
+    for m_name, pmap in preds_by_mode.items():
+        missing = frozen_all_set - set(pmap.keys())
+        extra = set(pmap.keys()) - frozen_all_set
+        assert not missing and not extra, f"[{m_name}] Frozen test roster mismatch! missing={len(missing)}, extra={len(extra)}"
+
+    common_all = sorted(frozen_all_set)
+    fresh_ids = sorted(fresh_set)
+    overlap_ids = sorted(overlap_set)
+    print(
+        f"\n[Roster Verified] Frozen test match: All={len(common_all)}/{len(frozen_all_set)} | "
+        f"Fresh={len(fresh_ids)}/{len(fresh_set)} | Overlap={len(overlap_ids)}/{len(overlap_set)}"
+    )
 
     eval_slice_summary("Test-1000 (All)", common_all, preds_by_mode)
     if fresh_ids:
-        eval_slice_summary("Test-Fresh (Brand-New Unseen Speakers)", fresh_ids, preds_by_mode)
+        eval_slice_summary("Test-Fresh (Brand-New Never-Seen Speakers)", fresh_ids, preds_by_mode)
     if overlap_ids:
         eval_slice_summary("Test-v7-Overlap (Same Speakers as v7)", overlap_ids, preds_by_mode)
 

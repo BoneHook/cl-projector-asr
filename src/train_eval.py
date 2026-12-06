@@ -421,18 +421,28 @@ def main():
     start_epoch = 1
     mode_save_dir = os.path.join(args.save_dir, args.mode)
     os.makedirs(mode_save_dir, exist_ok=True)
-    state_path = os.path.join(mode_save_dir, "train_state.json")
-    if os.path.exists(state_path) and os.path.exists(os.path.join(mode_save_dir, "projector_latest.pt")):
-        st_json = json.loads(open(state_path, encoding="utf-8").read())
-        last_ep = int(st_json.get("last_epoch", 0))
-        best_cer = float(st_json.get("best_cer", 999.0))
+    state_pt_path = os.path.join(mode_save_dir, "train_state_latest.pt")
+    if os.path.exists(state_pt_path) and os.path.exists(os.path.join(mode_save_dir, "projector_latest.pt")):
+        st = torch.load(state_pt_path, map_location="cpu", weights_only=False)
+        last_ep = int(st.get("epoch", 0))
+        best_cer = float(st.get("best_cer", 999.0))
         if last_ep >= 1:
             load_checkpoint(model, mode_save_dir, tag="latest", device=device)
+            optimizer.load_state_dict(st["optimizer_state_dict"])
+            if st.get("scaler_state_dict") is not None:
+                scaler.load_state_dict(st["scaler_state_dict"])
+            if scheduler is not None and st.get("scheduler_state_dict") is not None:
+                scheduler.load_state_dict(st["scheduler_state_dict"])
+            if st.get("py_rng_state") is not None:
+                random.setstate(st["py_rng_state"])
+            if st.get("torch_rng_state") is not None:
+                torch.set_rng_state(st["torch_rng_state"])
+            if torch.cuda.is_available() and st.get("cuda_rng_state") is not None:
+                torch.cuda.set_rng_state_all(st["cuda_rng_state"])
+            if st.get("loader_gen_state") is not None:
+                g.set_state(st["loader_gen_state"])
             start_epoch = last_ep + 1
-            if scheduler is not None:
-                for _ in range(last_ep * steps_per_epoch):
-                    scheduler.step()
-            print(f"[Resume] Restored epoch {last_ep} (best_cer={best_cer:.3f}), resuming from epoch {start_epoch}/{args.epochs}")
+            print(f"[Resume] Exact state restored from epoch {last_ep} (best_cer={best_cer:.3f}, AdamW+Scaler+RNG+DataLoader), resuming epoch {start_epoch}/{args.epochs}")
 
     for epoch in range(start_epoch, args.epochs + 1):
         model.train()
@@ -476,9 +486,24 @@ def main():
                 best_cer = dev_metrics["cer"]
                 save_checkpoint(model, mode_save_dir, tag="best")
 
+        # 先落盘模型权重，再原子写入包含 AdamW/Scaler/RNG/DataLoader 的完整状态快照
         save_checkpoint(model, mode_save_dir, tag="latest")
-        with open(state_path, "w", encoding="utf-8") as sf:
-            json.dump({"last_epoch": epoch, "best_cer": best_cer}, sf)
+        tmp_state = state_pt_path + ".tmp"
+        torch.save(
+            {
+                "epoch": epoch,
+                "best_cer": best_cer,
+                "optimizer_state_dict": optimizer.state_dict(),
+                "scaler_state_dict": scaler.state_dict(),
+                "scheduler_state_dict": scheduler.state_dict() if scheduler is not None else None,
+                "py_rng_state": random.getstate(),
+                "torch_rng_state": torch.get_rng_state(),
+                "cuda_rng_state": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
+                "loader_gen_state": g.get_state(),
+            },
+            tmp_state,
+        )
+        os.replace(tmp_state, state_pt_path)
 
     # 严格成对恢复同一最佳轮次的 projector_best + lora_best
     load_checkpoint(model, mode_save_dir, tag="best", device=device)

@@ -271,6 +271,91 @@ def test_chunk_alignment_no_tail_duplication():
     print("[PASS] align_text_to_chunks_by_energy & fa_timestamps zero tail-duplication verified!")
 
 
+def test_exact_epoch_resume_equivalence():
+    """
+    验收标准 7：对比“连续跑两轮”与“第 1 轮后重启恢复 AdamW + RNG + DataLoader”，
+    验证第 2 轮首批 utt_id 完全一致，且第 2 轮首步更新后的参数逐点等价 (max_abs_diff < 1e-6)！
+    """
+    import random
+    from torch.utils.data import DataLoader
+
+    samples = [
+        {
+            "utt_id": f"utt_{i:02d}",
+            "enc": [torch.randn(6, 16, generator=torch.Generator().manual_seed(100 + i)),
+                    torch.randn(6, 16, generator=torch.Generator().manual_seed(200 + i))],
+            "txt": [torch.tensor([10 + i, 20 + i]), torch.tensor([30 + i])],
+        }
+        for i in range(8)
+    ]
+    prompt_ids = torch.tensor([1, 2], dtype=torch.long)
+
+    def make_setup():
+        random.seed(42)
+        torch.manual_seed(42)
+        llm = TinyMockCausalLM(vocab_size=128, hidden_size=64)
+        model = StreamingSpeechLLM(
+            llm=llm, d_enc=16, d_proj=24, eoc_token_id=126, eos_token_id=127, pad_token_id=0,
+            projector_mode="closed_loop_scorer_only", target_rate=0.3047, budget_lambda=10.0,
+        )
+        opt = torch.optim.AdamW(model.projector.parameters(), lr=1e-3, weight_decay=0.01)
+        g = torch.Generator()
+        g.manual_seed(42)
+        loader = DataLoader(samples, batch_size=2, shuffle=True, generator=g, collate_fn=lambda b: b)
+        return model, opt, g, loader
+
+    def step_batch(model, opt, batch):
+        opt.zero_grad()
+        out = model(
+            prompt_ids,
+            [x["enc"] for x in batch],
+            [x["txt"] for x in batch],
+        )
+        out["loss"].backward()
+        opt.step()
+
+    # Run A: 连续跑完 Epoch 1 + Epoch 2 首步
+    m_a, opt_a, g_a, loader_a = make_setup()
+    for b in loader_a:
+        step_batch(m_a, opt_a, b)
+    ep2_b1_a = next(iter(loader_a))
+    ids_a = [x["utt_id"] for x in ep2_b1_a]
+    step_batch(m_a, opt_a, ep2_b1_a)
+    params_a = {k: v.detach().clone() for k, v in m_a.projector.state_dict().items()}
+
+    # Run B: 跑完 Epoch 1 后保存完整状态，彻底重建再恢复跑 Epoch 2 首步
+    m_b1, opt_b1, g_b1, loader_b1 = make_setup()
+    for b in loader_b1:
+        step_batch(m_b1, opt_b1, b)
+    snap = {
+        "proj": {k: v.detach().clone() for k, v in m_b1.projector.state_dict().items()},
+        "opt": opt_b1.state_dict(),
+        "py_rng": random.getstate(),
+        "torch_rng": torch.get_rng_state(),
+        "gen": g_b1.get_state(),
+    }
+
+    # 模拟断线重启（故意扰乱 RNG 后再恢复）
+    random.seed(9999)
+    torch.manual_seed(9999)
+    m_b2, opt_b2, g_b2, loader_b2 = make_setup()
+    m_b2.projector.load_state_dict(snap["proj"])
+    opt_b2.load_state_dict(snap["opt"])
+    random.setstate(snap["py_rng"])
+    torch.set_rng_state(snap["torch_rng"])
+    g_b2.set_state(snap["gen"])
+
+    ep2_b1_b = next(iter(loader_b2))
+    ids_b = [x["utt_id"] for x in ep2_b1_b]
+    step_batch(m_b2, opt_b2, ep2_b1_b)
+    params_b = {k: v.detach().clone() for k, v in m_b2.projector.state_dict().items()}
+
+    assert ids_a == ids_b, f"Epoch 2 batch 1 utt_id mismatch: {ids_a} vs {ids_b}"
+    max_diff = max((params_a[k] - params_b[k]).abs().max().item() for k in params_a)
+    assert max_diff < 1e-6, f"Resumed step 1 weight diff too large: {max_diff}"
+    print(f"[PASS] Exact epoch resume equivalence (ep2 batch1 ids={ids_a}, max_param_diff={max_diff:.2e})")
+
+
 if __name__ == "__main__":
     test_stateful_causal_conv_exact_equivalence()
     test_scorer_receives_direct_asr_gradient()
@@ -279,4 +364,5 @@ if __name__ == "__main__":
     test_st_budget_loss_catches_threshold_cheat()
     test_zero_emit_chunk_defers_text_and_feedback()
     test_chunk_alignment_no_tail_duplication()
+    test_exact_epoch_resume_equivalence()
     print("\nALL V4 UNIT TESTS PASSED WITH ZERO ERRORS!")
