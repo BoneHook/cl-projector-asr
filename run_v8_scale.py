@@ -91,11 +91,21 @@ def ensure_openslr_aishell():
     inner_tars = sorted(wav_dir.glob("*.tar.gz")) if wav_dir.exists() else []
     # 若转录缺失，或现有 WAV 不足 100k 且没有待解压的说话人压缩包（例如复用了旧 v7 部分目录），拉取完整 OpenSLR33
     if not transcript_path.exists() or (len(existing_wavs) < 100000 and len(inner_tars) == 0):
-        print(f"[Data] Downloading OpenSLR 33 full AISHELL-1 -> {TGZ_PATH} (resumable curl)...")
-        subprocess.run(
-            ["curl", "-L", "-C", "-", "--retry", "5", "--retry-delay", "3", "-sS", "-o", str(TGZ_PATH), OPENSLR_URL],
-            check=True,
-        )
+        print(f"[Data] Downloading OpenSLR 33 full AISHELL-1 -> {TGZ_PATH} ...")
+        if shutil.which("aria2c"):
+            subprocess.run(
+                [
+                    "aria2c", "-c", "-x", "16", "-s", "16", "-k", "1M",
+                    "--summary-interval=10", "--console-log-level=notice",
+                    "-d", str(TGZ_PATH.parent), "-o", TGZ_PATH.name, OPENSLR_URL,
+                ],
+                check=True,
+            )
+        else:
+            subprocess.run(
+                ["curl", "-L", "-C", "-", "--retry", "5", "--retry-delay", "3", "-#", "-o", str(TGZ_PATH), OPENSLR_URL],
+                check=True,
+            )
         print(f"[Data] Extracting {TGZ_PATH} -> {DATA_ROOT.parent} ...")
         with tarfile.open(TGZ_PATH, "r:gz") as tf:
             tf.extractall(DATA_ROOT.parent)
