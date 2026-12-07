@@ -214,6 +214,7 @@ class StatefulMergeProjector(nn.Module):
         use_film: bool = True,
         max_group_size: int = 4,
         fixed_group_size: int = 2,
+        fixed_match_stride: int = 4,
         init_emit_rate_2x: float = 0.56,
         feedback_dropout: float = 0.15,
         feedback_noise_std: float = 0.02,
@@ -227,6 +228,7 @@ class StatefulMergeProjector(nn.Module):
         self.use_film = use_film and self.use_llm_feedback
         self.max_group_size = max_group_size
         self.fixed_group_size = fixed_group_size
+        self.fixed_match_stride = fixed_match_stride
         self.feedback_dropout = feedback_dropout
         self.feedback_noise_std = feedback_noise_std
 
@@ -383,21 +385,26 @@ class StatefulMergeProjector(nn.Module):
             tokens_b: List[torch.Tensor] = []
 
             M = u_mod.size(0)
-            for t in range(M):
-                u_t = u_mod[t]
-                is_chunk_end = (t == M - 1)
-                cur_grp_len = len(grp_feats) + 1  # 加入 u_t 后的组长度 in [1..max_group_size]
+            if not self.dynamic_merge and M > 0:
+                # Config B: 与 A_fixed (downsample_rate=fixed_match_stride) 逐块严格对齐 Token 数，
+                # 将 M 个 2x 卷积状态按块长尽量均分（例: 10 帧 -> M=5, A5发2个 -> 固定切 [3, 2]；6 帧 -> M=3, A5发2个 -> [2, 1]）
+                k_target = min(M, max(1, (cur_len + self.fixed_match_stride - 1) // self.fixed_match_stride))
+                base, rem = divmod(M, k_target)
+                plan = [base + 1] * rem + [base] * (k_target - rem)
+                offset = 0
+                for g_sz in plan:
+                    g_feats = [u_mod[offset + idx] for idx in range(g_sz)]
+                    offset += g_sz
+                    tokens_b.append(self._emit_group(g_feats, [], None))
+                    wait_steps.append(g_sz - 1)
+                    group_sizes.append(g_sz)
+                grp_feats = []
+            else:
+                for t in range(M):
+                    u_t = u_mod[t]
+                    is_chunk_end = (t == M - 1)
+                    cur_grp_len = len(grp_feats) + 1  # 加入 u_t 后的组长度 in [1..max_group_size]
 
-                if not self.dynamic_merge:
-                    # Config B: 固定 2 步合并 + 块末零扣帧
-                    grp_feats.append(u_t)
-                    if cur_grp_len >= self.fixed_group_size or is_chunk_end:
-                        k = len(grp_feats)
-                        tokens_b.append(self._emit_group(grp_feats, [], None))
-                        wait_steps.append(k - 1)
-                        group_sizes.append(k)
-                        grp_feats = []
-                else:
                     # Config C / D: 块内动态 1..4 步合并 + 块末零扣帧
                     len_idx = torch.tensor(
                         min(cur_grp_len, self.max_group_size), dtype=torch.long, device=device
@@ -489,6 +496,7 @@ def build_projector(
             dynamic_merge=False,
             use_llm_feedback=False,
             fixed_group_size=2,
+            fixed_match_stride=downsample_rate,
         )
     elif mode == "open_merge":
         return StatefulMergeProjector(
