@@ -100,6 +100,100 @@ def diag1_compare_preds():
         )
 
 
+def _group_sizes_to_emit_mask(gs: List[int]) -> List[int]:
+    mask = []
+    for g in gs:
+        mask.extend([0] * (g - 1) + [1])
+    return mask
+
+
+def diag1b_fixed2_baseline_and_rate_floor():
+    """
+    1. 从真实缓存读取每块帧数 T_c -> 2x 步数 M_c = ceil(T_c / 2)，构造固定两步一组基线（块尾收余数），
+       直接计算 C_v3、D1_v3 相对固定基线的整句一致率与逐内部步发射位置一致率；
+    2. 精确计算当前语料在 max_group_size=4 (以及 max_group_size=5) + 块末强制发射下的理论最低 token 率下限。
+    """
+    print("\n" + "=" * 100)
+    print("[DIAG 1B] Fixed-2-Step Baseline Agreement & Empirical Minimum Achievable Token Rate Floor")
+    print("=" * 100)
+
+    if not (CACHE_DIR / "test.jsonl").exists() and SYNC_TAR.exists():
+        print(f"[Resume] Restoring {CACHE_DIR} from {SYNC_TAR} -> {CACHE_DIR.parent} ...")
+        CACHE_DIR.parent.mkdir(parents=True, exist_ok=True)
+        with tarfile.open(SYNC_TAR, "r") as tf:
+            tf.extractall(CACHE_DIR.parent)
+
+    pc = CKPT_DIR / "preds_open_merge.jsonl"
+    pd = CKPT_DIR / "preds_closed_loop_scorer_only.jsonl"
+    rc = {r["utt_id"]: r for r in map(json.loads, pc.read_text(encoding="utf-8").splitlines()) if r}
+    rd = {r["utt_id"]: r for r in map(json.loads, pd.read_text(encoding="utf-8").splitlines()) if r}
+
+    test_mf = CACHE_DIR / "test.jsonl"
+    assert test_mf.exists(), f"Missing {test_mf}"
+    test_recs = [json.loads(l) for l in test_mf.read_text(encoding="utf-8").splitlines() if l.strip()]
+
+    c_exact_utt = d_exact_utt = 0
+    c_step_match = d_step_match = tot_steps = 0
+    c_int_match = d_int_match = tot_int_steps = 0
+
+    tot_frames = 0
+    min_tok_g4 = 0
+    min_tok_g5 = 0
+    fixed2_tok = 0
+
+    for rec in test_recs:
+        uid = rec["utt_id"]
+        chunks = torch.load(rec["feat_path"], map_location="cpu", weights_only=False)
+        fixed2_gs: List[int] = []
+        chunk_end_mask: List[bool] = []
+
+        for ch in chunks:
+            T_c = int(ch.size(0))
+            if T_c == 0:
+                continue
+            M_c = (T_c + 1) // 2
+            tot_frames += T_c
+            min_tok_g4 += (M_c + 3) // 4   # ceil(M_c / 4) == ceil(T_c / 8)
+            min_tok_g5 += (M_c + 4) // 5   # 若 max_group_size=5，10 帧块可压到 1 token
+            # 固定每两步合并 + 块尾收余数 (例: M_c=5 -> [2, 2, 1])
+            q, rem = divmod(M_c, 2)
+            gs_c = [2] * q + ([1] if rem else [])
+            fixed2_gs.extend(gs_c)
+            fixed2_tok += len(gs_c)
+            chunk_end_mask.extend([False] * (M_c - 1) + [True])
+
+        f_mask = _group_sizes_to_emit_mask(fixed2_gs)
+        if uid in rc and uid in rd:
+            gc = rc[uid]["group_sizes"]
+            gd = rd[uid]["group_sizes"]
+            if gc == fixed2_gs:
+                c_exact_utt += 1
+            if gd == fixed2_gs:
+                d_exact_utt += 1
+            cm = _group_sizes_to_emit_mask(gc)
+            dm = _group_sizes_to_emit_mask(gd)
+            if len(cm) == len(f_mask) and len(dm) == len(f_mask):
+                for idx, is_end in enumerate(chunk_end_mask):
+                    tot_steps += 1
+                    c_step_match += int(cm[idx] == f_mask[idx])
+                    d_step_match += int(dm[idx] == f_mask[idx])
+                    if not is_end:
+                        tot_int_steps += 1
+                        c_int_match += int(cm[idx] == f_mask[idx])
+                        d_int_match += int(dm[idx] == f_mask[idx])
+
+    n_u = len(test_recs)
+    print(f"Test1000 vs Deterministic Fixed-2-Step Baseline (per-chunk [2,2,...,rem]):")
+    print(f"  C_v3  exact utterance match : {c_exact_utt:4d} / {n_u} ({100.0 * c_exact_utt / n_u:.2f}%)")
+    print(f"  D1_v3 exact utterance match : {d_exact_utt:4d} / {n_u} ({100.0 * d_exact_utt / n_u:.2f}%)")
+    print(f"  C_v3  non-chunk-end step agreement : {c_int_match} / {tot_int_steps} ({100.0 * c_int_match / max(tot_int_steps, 1):.2f}%)")
+    print(f"  D1_v3 non-chunk-end step agreement : {d_int_match} / {tot_int_steps} ({100.0 * d_int_match / max(tot_int_steps, 1):.2f}%)")
+    print(f"\nEmpirical Token Rate Bounds on Test1000 (total_frames={tot_frames}):")
+    print(f"  Fixed-2-step baseline rate         : {fixed2_tok / tot_frames:.4f} ({tot_frames / fixed2_tok:.2f}x)")
+    print(f"  Min achievable rate (G_max=4)      : {min_tok_g4 / tot_frames:.4f} ({tot_frames / min_tok_g4:.2f}x)  [sum ceil(T_c/8) / sum T_c]")
+    print(f"  Min achievable rate (G_max=5)      : {min_tok_g5 / tot_frames:.4f} ({tot_frames / min_tok_g5:.2f}x)  [if max_group_size=5]")
+
+
 @torch.no_grad()
 def diag2_counterfactual_d1():
     print("\n" + "=" * 100)
@@ -259,4 +353,5 @@ def diag2_counterfactual_d1():
 
 if __name__ == "__main__":
     diag1_compare_preds()
+    diag1b_fixed2_baseline_and_rate_floor()
     diag2_counterfactual_d1()
