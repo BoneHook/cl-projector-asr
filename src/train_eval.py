@@ -174,9 +174,8 @@ def calibrate_threshold_on_dev(
         fb_tables = model._precompute_text_hidden_table(prompt_ids, text_batch, device)
 
     prompt_len = prompt_ids.numel()
-    best_tau = 0.5
-    best_gap = 999.0
-    for tau in [0.35, 0.40, 0.45, 0.48, 0.50, 0.52, 0.55, 0.60, 0.65]:
+    scan_results = []
+    for tau in [0.30, 0.35, 0.40, 0.45, 0.50, 0.55, 0.60, 0.65, 0.70, 0.75, 0.80, 0.85, 0.90]:
         tot_frames = 0
         tot_tokens = 0
         for i in range(n):
@@ -207,11 +206,40 @@ def calibrate_threshold_on_dev(
                     if fb_tables is not None:
                         cur_fb = fb_tables[i, prompt_len + committed - 1, :].to(dtype=proj_dtype).unsqueeze(0)
         emp_rate = tot_tokens / max(tot_frames, 1)
-        gap = abs(emp_rate - target_rate)
+        scan_results.append((abs(emp_rate - target_rate), tau, emp_rate))
+
+    scan_results.sort(key=lambda x: x[0])
+    top_candidates = [tau for _, tau, _ in scan_results[:2]]
+
+    # 用模型自行流式解码（真实历史反馈，非参考文本前缀）核验前 2 个候选阈值在 Dev 上的实测发射率
+    best_tau = top_candidates[0]
+    best_gap = 999.0
+    best_real_rate = 0.0
+    for tau in top_candidates:
+        tot_f = 0
+        tot_t = 0
+        for i in range(n):
+            item = dev_ds[i]
+            res = model.generate_streaming(
+                prompt_ids=prompt_ids,
+                encoder_chunks=item["encoder_chunks"],
+                max_new_tokens_per_chunk=8,
+                emit_threshold=tau,
+            )
+            tot_f += res["total_frames"]
+            tot_t += res["total_emitted_tokens"]
+        real_rate = tot_t / max(tot_f, 1)
+        gap = abs(real_rate - target_rate)
+        print(f"  [Calib Verify] tau={tau:.2f} -> real_streaming Dev{n} rate={real_rate:.4f} (gap={gap:.4f})")
         if gap < best_gap:
             best_gap = gap
             best_tau = tau
-    print(f"[Calib] Selected emit_threshold={best_tau:.2f} on Dev{n} (target_rate={target_rate:.4f}, gap={best_gap:.4f})")
+            best_real_rate = real_rate
+
+    print(
+        f"[Calib] Selected emit_threshold={best_tau:.2f} on Dev{n} "
+        f"(target_rate={target_rate:.4f}, real_streaming_rate={best_real_rate:.4f}, gap={best_gap:.4f})"
+    )
     return best_tau
 
 

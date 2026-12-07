@@ -75,10 +75,12 @@ class FixedStreamingProjector(nn.Module):
             x_conv = self.conv(x_b.unsqueeze(0).transpose(1, 2)).transpose(1, 2).squeeze(0)
             z_b = self.net(x_conv)
             emitted_list.append(z_b)
-            # 固定 4x 卷积相当于每 2 个 2x 步输出 1 个 token -> wait_steps = 1
+            # 固定 r-x 卷积在 2x 步长 (120ms) 尺度下的等效等待步数 = r/2 - 1 (r=4 -> 1.0=120ms, r=5 -> 1.5=180ms)
+            fixed_wait = max(0.0, self.downsample_rate / 2.0 - 1.0)
+            fixed_grp = max(1, (self.downsample_rate + 1) // 2)
             for _ in range(z_b.size(0)):
-                wait_steps.append(1)
-                group_sizes.append(2)
+                wait_steps.append(fixed_wait)
+                group_sizes.append(fixed_grp)
 
         stats = {"wait_steps": wait_steps, "group_sizes": group_sizes}
         return emitted_list, None, None, stats
