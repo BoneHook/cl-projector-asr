@@ -215,6 +215,7 @@ class StatefulMergeProjector(nn.Module):
         max_group_size: int = 4,
         fixed_group_size: int = 2,
         fixed_match_stride: int = 4,
+        reset_conv_history: bool = False,
         init_emit_rate_2x: float = 0.56,
         feedback_dropout: float = 0.15,
         feedback_noise_std: float = 0.02,
@@ -229,6 +230,7 @@ class StatefulMergeProjector(nn.Module):
         self.max_group_size = max_group_size
         self.fixed_group_size = fixed_group_size
         self.fixed_match_stride = fixed_match_stride
+        self.reset_conv_history = reset_conv_history
         self.feedback_dropout = feedback_dropout
         self.feedback_noise_std = feedback_noise_std
 
@@ -361,9 +363,14 @@ class StatefulMergeProjector(nn.Module):
             x_b = h_chunk[b, :cur_len, :]
             st_b = state[b]
 
-            # Step 1: 2x 有状态因果卷积（跨块保留末尾 2 帧真实左上下文，同时块末零扣帧 flush_chunk=True）
+            # Step 1: 2x 有状态因果卷积（跨块保留末尾 2 帧真实左上下文，或消融模式下每块清零历史）
+            cur_conv_state = (
+                self.causal_conv.init_buf(device, h_chunk.dtype)
+                if self.reset_conv_history
+                else st_b["conv_state"]
+            )
             u_seq, _, new_conv_state = self.causal_conv.forward_chunk_single(
-                x_b, st_b["conv_state"], is_final=is_final, flush_chunk=True
+                x_b, cur_conv_state, is_final=is_final, flush_chunk=True
             )
 
             # Step 2: 可选 FiLM 语义反馈调制（closed_loop_scorer_only 跳过 FiLM，仅将 fb_b 传入打分器）
@@ -497,6 +504,18 @@ def build_projector(
             use_llm_feedback=False,
             fixed_group_size=2,
             fixed_match_stride=downsample_rate,
+            reset_conv_history=False,
+        )
+    elif mode == "stateful_fixed_merge_no_history":
+        return StatefulMergeProjector(
+            d_enc=d_enc,
+            d_proj=d_proj,
+            d_llm=d_llm,
+            dynamic_merge=False,
+            use_llm_feedback=False,
+            fixed_group_size=2,
+            fixed_match_stride=downsample_rate,
+            reset_conv_history=True,
         )
     elif mode == "open_merge":
         return StatefulMergeProjector(

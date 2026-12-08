@@ -346,7 +346,14 @@ def main():
         "--mode",
         type=str,
         default="closed_loop_merge",
-        choices=["fixed", "stateful_fixed_merge", "open_merge", "closed_loop_scorer_only", "closed_loop_merge"],
+        choices=[
+            "fixed",
+            "stateful_fixed_merge",
+            "stateful_fixed_merge_no_history",
+            "open_merge",
+            "closed_loop_scorer_only",
+            "closed_loop_merge",
+        ],
     )
     parser.add_argument("--d_proj", type=int, default=512)
     parser.add_argument("--downsample_rate", type=int, default=4)
