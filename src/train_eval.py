@@ -1,5 +1,6 @@
 import argparse
 import json
+import math
 import os
 import random
 import time
@@ -76,11 +77,18 @@ def get_precision_config():
         return torch.float16, True
 
 
+LORA_TARGET_PRESETS = {
+    "attn": ["q_proj", "k_proj", "v_proj", "o_proj"],
+    "all_linear": ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
+}
+
+
 def load_llm_with_lora(
     llm_name: str,
     amp_dtype: torch.dtype,
     use_4bit: bool = False,
     lora_r: int = 16,
+    lora_targets: str = "attn",
 ):
     tokenizer = AutoTokenizer.from_pretrained(llm_name, trust_remote_code=True)
     if tokenizer.pad_token_id is None:
@@ -108,15 +116,17 @@ def load_llm_with_lora(
             trust_remote_code=True,
         )
 
+    target_modules = LORA_TARGET_PRESETS[lora_targets]
     lora_cfg = LoraConfig(
         r=lora_r,
         lora_alpha=lora_r * 2,
-        target_modules=["q_proj", "k_proj", "v_proj", "o_proj"],
+        target_modules=target_modules,
         lora_dropout=0.05,
         bias="none",
         task_type="CAUSAL_LM",
     )
     llm = get_peft_model(llm, lora_cfg)
+    print(f"[LoRA] targets={lora_targets} ({target_modules}), r={lora_r}")
     llm.print_trainable_parameters()
 
     # 使用高频自然分隔符 '\n' 作为 chunk 结束符 <EOC>
@@ -368,6 +378,9 @@ def main():
     parser.add_argument("--lr_proj", type=float, default=1e-3)
     parser.add_argument("--lr_lora", type=float, default=2e-4)
     parser.add_argument("--lr_schedule", type=str, default="constant", choices=["constant", "cosine"])
+    parser.add_argument("--warmup_ratio", type=float, default=0.0)
+    parser.add_argument("--lora_targets", type=str, default="attn", choices=["attn", "all_linear"])
+    parser.add_argument("--lora_r", type=int, default=16)
     parser.add_argument("--use_4bit", action="store_true")
     parser.add_argument("--max_eval_samples", type=int, default=100)
     parser.add_argument("--eval_only_dir", type=str, default="", help="Only evaluate an existing checkpoint dir (projector_best + lora_best)")
@@ -381,7 +394,11 @@ def main():
 
     amp_dtype, use_scaler = get_precision_config()
     llm, tokenizer, eoc_id = load_llm_with_lora(
-        args.llm_name, amp_dtype=amp_dtype, use_4bit=args.use_4bit
+        args.llm_name,
+        amp_dtype=amp_dtype,
+        use_4bit=args.use_4bit,
+        lora_r=args.lora_r,
+        lora_targets=args.lora_targets,
     )
 
     train_ds = CachedChunkDataset(os.path.join(args.cache_dir, "train.jsonl"), tokenizer)
@@ -445,10 +462,27 @@ def main():
     total_opt_steps = max(1, steps_per_epoch * args.epochs)
     scheduler = None
     if args.lr_schedule == "cosine":
-        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
-            optimizer, T_max=total_opt_steps, eta_min=1e-5
-        )
-        print(f"[LR] Using CosineAnnealingLR (T_max={total_opt_steps}, eta_min=1e-5)")
+        warmup_steps = int(total_opt_steps * max(0.0, args.warmup_ratio))
+        if warmup_steps > 0:
+            min_lr_ratio = 0.05  # decay smoothly to 5% of initial LR
+
+            def lr_lambda(current_step: int) -> float:
+                if current_step < warmup_steps:
+                    return float(current_step + 1) / float(max(1, warmup_steps))
+                progress = float(current_step - warmup_steps) / float(max(1, total_opt_steps - warmup_steps))
+                progress = min(1.0, max(0.0, progress))
+                return min_lr_ratio + 0.5 * (1.0 - min_lr_ratio) * (1.0 + math.cos(math.pi * progress))
+
+            scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
+            print(
+                f"[LR] Using Warmup+Cosine (total_steps={total_opt_steps}, "
+                f"warmup_steps={warmup_steps}, min_lr_ratio={min_lr_ratio})"
+            )
+        else:
+            scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+                optimizer, T_max=total_opt_steps, eta_min=1e-5
+            )
+            print(f"[LR] Using CosineAnnealingLR (T_max={total_opt_steps}, eta_min=1e-5)")
     else:
         print(f"[LR] Using constant LR (lr_proj={args.lr_proj}, lr_lora={args.lr_lora})")
 
