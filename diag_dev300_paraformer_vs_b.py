@@ -18,8 +18,6 @@ import time
 from pathlib import Path
 from typing import Dict, List, Set
 
-import numpy as np
-import soundfile as sf
 import torch
 from tqdm import tqdm
 
@@ -108,6 +106,7 @@ def eval_native_paraformer_dev300(dev_records: List[Dict], wav_map: Dict[str, Pa
             return json.loads(res_path.read_text(encoding="utf-8"))
 
     from funasr import AutoModel
+    import soundfile as sf
     import torchaudio
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -252,9 +251,9 @@ def paired_bootstrap_ci(
         ref = normalize_zh_text(preds_a[uid]["ref"])
         ha = normalize_zh_text(preds_a[uid]["hyp"])
         hb = normalize_zh_text(preds_b[uid]["hyp"])
-        sa, da, ia, _ = levenshtein_align(list(ref), list(ha))
-        sb, db, ib, _ = levenshtein_align(list(ref), list(hb))
-        pairs.append((sa + da + ia, sb + db + ib, len(ref)))
+        ea, _ = levenshtein_align(list(ref), list(ha))
+        eb, _ = levenshtein_align(list(ref), list(hb))
+        pairs.append((ea, eb, len(ref)))
     n = len(pairs)
     tot_a = sum(x[0] for x in pairs)
     tot_b = sum(x[1] for x in pairs)
